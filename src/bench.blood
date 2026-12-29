@@ -1,0 +1,71 @@
+namespace live.bench
+
+// Micro-benchmarks for typed full-snapshot SSE encoding and decoding.
+
+@derive(std.Json, Eq)
+priv struct BenchSnapshot {
+    seq: u64,
+    status: str,
+    active: bool,
+    runs_total: i64,
+    runs_running: i64,
+    queue_pending: i64,
+    label: str,
+}
+
+priv fn sample_snapshot() -> BenchSnapshot {
+    BenchSnapshot {
+        seq: 42u64,
+        status: "running",
+        active: true,
+        runs_total: 128,
+        runs_running: 6,
+        queue_pending: 14,
+        label: "order-saga-live",
+    }
+}
+
+pub fn bench_encode_native(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let snap = sample_snapshot()
+    while b.step() {
+        let frame = live.encode<BenchSnapshot>(snap, .Native, 42u64)
+        acc = acc.wrapping_add(std.text.len(frame))
+    }
+    acc
+}
+
+pub fn bench_encode_datastar(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let snap = sample_snapshot()
+    while b.step() {
+        let frame = live.encode<BenchSnapshot>(snap, .Datastar, 42u64)
+        acc = acc.wrapping_add(std.text.len(frame))
+    }
+    acc
+}
+
+pub fn bench_decode_native(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let payload = std.json.encode<BenchSnapshot>(sample_snapshot())
+    while b.step() {
+        match try live.decode<BenchSnapshot>("live-patch", payload, .Native) {
+            .Ok(s) => acc = acc.wrapping_add(s.seq),
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_decode_datastar(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let json = std.json.encode<BenchSnapshot>(sample_snapshot())
+    let payload = "signals $json"
+    while b.step() {
+        match try live.decode<BenchSnapshot>("datastar-patch-signals", payload, .Datastar) {
+            .Ok(s) => acc = acc.wrapping_add(s.seq),
+            .Err(_) => (),
+        }
+    }
+    acc
+}
