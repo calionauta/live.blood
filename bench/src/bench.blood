@@ -1,4 +1,4 @@
-namespace live.bench
+namespace live_bench
 
 // Micro-benchmarks for typed full-snapshot SSE encoding and decoding.
 
