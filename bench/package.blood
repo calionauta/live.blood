@@ -1,0 +1,7 @@
+Package {
+    name: "live_bench"
+    version: "0.1.2"
+    deps: [
+        Dep { name: "live", caps: [] }
+    ]
+}

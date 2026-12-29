@@ -1,4 +1,4 @@
-entry = ["live.*"]
+entry = ["live.*", "live_bench.*"]
 
 [complexity]
 max = 25
