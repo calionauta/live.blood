@@ -11,7 +11,7 @@ namespace live
 @derive(Copy, Eq)
 pub enum Codec { Native, Datastar }
 
-@derive(Eq)
+@derive(Copy, Eq)
 pub enum Error { WrongEvent, MissingPayload, UnsupportedDirective, InvalidJson }
 
 /// Machine-readable error name (stable string form for logs and clients).

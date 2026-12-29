@@ -16,6 +16,19 @@ single state.
 - `js/live.js` — zero-dependency ES module (SSE reader + reconnect, Wasm
   bridge, intent POST). No build step; works in browsers and Node 22.
 
+## Install
+
+```blood
+Dep { name: "live", source: .Git { url: "https://github.com/calionauta/live.blood.git", tag: "v0.1.0" } }
+```
+
+```sh
+blood pkg add github:calionauta/live.blood@v0.1.0 --name live
+```
+
+Copy `js/live.js` into the web host that instantiates the `ui.web` Wasm module
+(it is a single standalone ES module, no build step).
+
 ## Wire rules
 
 One event carries **one full snapshot** of the struct.
@@ -123,7 +136,7 @@ Native (non-Wasm) Blood clients need no JS: read the SSE stream with
 `pkg/http` and call `live.decode<T>(event_name, data, live.Codec.Native)` per
 event; `live.encode<T>` is all the server side needs.
 
-## Status (spike, 2026-12-29)
+## Status (v0.1.0, 2026-12-29)
 
 Verified headlessly in Node against a real Blood v0.0.25 Wasm build:
 
@@ -140,8 +153,8 @@ the event emitted by `datastar.blood`'s `SseWriter`.
 test, plus a cross-workspace compatibility run against `datastar.blood` (32
 tests).
 
-Not verified yet: a real browser canvas render, a Blood `pkg/http` SSE server
-(example uses a Node server), and a live `datastar.blood` endpoint.
+Not verified yet: a real browser canvas render and a Blood `pkg/http` SSE
+server (example uses a Node server).
 
 ## Relationship to `datastar.blood`
 
