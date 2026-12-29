@@ -57,7 +57,8 @@ pub fn live_take_intent(handle: u64, mut out: [u8]) -> u32
 ```
 
 Host side (`wasmBridge` reuses two scratch buffers — no allocation per event —
-and grows the intent buffer when the app answers `0xFFFFFFFF`):
+and grows the intent buffer when the app answers `0xFFFFFFFF`, up to a hard cap
+of `MAX_INTENT_BYTES = 1 MiB`):
 
 ```js
 import { connect, wasmBridge, drainIntent } from './js/live.js'
@@ -70,8 +71,12 @@ connect({
   onEvent: (ev) => { if (!bridge.feed(ev.event, ev.data)) console.warn('rejected patch', ev.event) },
 })
 // after each frame step that handled input:
-await drainIntent(bridge, '/intent')
+await drainIntent(bridge, '/intent') // throws if the POST is non-2xx (err.status, err.intent)
 ```
+
+`drainIntent` returns the intent JSON on 2xx, `''` when nothing was queued, and
+throws on a non-2xx POST (the Wasm outbox was already drained, so `err.intent`
+carries the JSON for a retry).
 
 `connect()` fails fast (rejects) when the response is not `text/event-stream`
 (misconfigured endpoint, 200 HTML login page) or when `onEvent` throws — a

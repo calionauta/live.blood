@@ -11,6 +11,7 @@
 export const FEED_EXPORT = 'live_feed';
 export const INTENT_EXPORT = 'live_take_intent';
 export const INTENT_TOO_SMALL = 0xffffffff;
+export const MAX_INTENT_BYTES = 1 << 20;
 
 const DEFAULT_RETRY_MS = 1000;
 const MAX_RETRY_MS = 15000;
@@ -57,9 +58,10 @@ export function createSseParser(onEvent) {
 
 /**
  * Connects to an SSE endpoint and dispatches each event to `onEvent`.
- * Retries transient failures with jittered backoff until `signal` aborts.
- * Fails fast (rejects) when the stream is not text/event-stream or when the
- * `onEvent` callback throws (a bug must not turn into a reconnect loop).
+ * Retries transient failures with jittered backoff (never above `maxRetryMs`)
+ * until `signal` aborts. Fails fast (rejects) when the stream is not
+ * text/event-stream or when the `onEvent` callback throws (a bug must not turn
+ * into a reconnect loop); fatal exits abort the request and cancel the reader.
  */
 export async function connect({
   url,
@@ -72,6 +74,8 @@ export async function connect({
   headers = {},
 }) {
   if (typeof onEvent !== 'function') throw new TypeError('live: connect needs onEvent');
+  const cap = Math.max(1, maxRetryMs);
+  const baseRetry = Math.max(1, Math.min(retryMs, cap));
   const ctl = new AbortController();
   const onAbort = () => ctl.abort();
   if (signal) {
@@ -84,10 +88,21 @@ export async function connect({
     const t = setTimeout(done, ms);
     ctl.signal.addEventListener('abort', done, { once: true });
   });
-  let backoff = retryMs;
+  let backoff = baseRetry;
+  const nextDelay = () => {
+    const delay = Math.min(cap, Math.round(backoff * (0.9 + Math.random() * 0.2)));
+    backoff = Math.min(backoff * 2, cap);
+    return delay;
+  };
   try {
     while (!ctl.signal.aborted) {
       onStatus({ state: 'connecting' });
+      let reader = null;
+      const fatal = async (error) => {
+        ctl.abort();
+        if (reader) { try { await reader.cancel(); } catch { /* already closed */ } }
+        onStatus({ state: 'fatal', error });
+      };
       try {
         const res = await fetchImpl(url, {
           headers: { accept: 'text/event-stream', ...headers },
@@ -98,15 +113,16 @@ export async function connect({
         if (ct !== 'text/event-stream') {
           const err = new Error(`live: expected text/event-stream, got '${ct || 'none'}'`);
           err.fatal = true;
+          try { await res.body.cancel(); } catch { /* already closed */ }
           throw err;
         }
         onStatus({ state: 'open' });
-        backoff = retryMs;
+        backoff = baseRetry;
         const read = createSseParser((ev) => {
-          backoff = retryMs;
+          backoff = baseRetry;
           try { onEvent(ev); } catch (err) { throw new CallbackError(err); }
         });
-        const reader = res.body.getReader();
+        reader = res.body.getReader();
         const dec = new TextDecoder();
         for (;;) {
           const { value, done } = await reader.read();
@@ -117,18 +133,20 @@ export async function connect({
         onStatus({ state: 'reconnect' });
       } catch (err) {
         if (err instanceof CallbackError) {
-          onStatus({ state: 'fatal', error: err.cause });
+          await fatal(err.cause);
           throw err.cause;
         }
         if (ctl.signal.aborted) break;
         if (err && err.fatal) {
-          onStatus({ state: 'fatal', error: err });
+          await fatal(err);
           throw err;
         }
-        onStatus({ state: 'error', error: err, retryMs: backoff });
+        const delay = nextDelay();
+        onStatus({ state: 'error', error: err, retryMs: delay });
+        await sleep(delay);
+        continue;
       }
-      await sleep(Math.round(backoff * (0.9 + Math.random() * 0.2)));
-      backoff = Math.min(backoff * 2, maxRetryMs);
+      await sleep(nextDelay());
     }
   } finally {
     if (signal) signal.removeEventListener('abort', onAbort);
@@ -139,7 +157,8 @@ export async function connect({
 /**
  * Bridge to a `ui.web` Wasm app. Reuses two scratch buffers (no per-event
  * allocation after warmup). `feed` returns the Wasm export's u32 (1 = applied,
- * 0 = rejected); `takeIntent` drains one intent JSON or returns ''.
+ * 0 = rejected); `takeIntent` drains one intent JSON or returns ''. Intents are
+ * capped at MAX_INTENT_BYTES; a larger one throws RangeError.
  */
 export function wasmBridge(exports, handle, { feedExport = FEED_EXPORT, intentExport = INTENT_EXPORT } = {}) {
   const feedFn = exports[feedExport];
@@ -150,12 +169,13 @@ export function wasmBridge(exports, handle, { feedExport = FEED_EXPORT, intentEx
   const enc = new TextEncoder();
   const dec = new TextDecoder();
   let inPtr = 0, inCap = 0, outPtr = 0, outCap = 0;
+  // Allocate before freeing: a failed alloc leaves the caller's pointer valid.
   const grow = (ptr, cap, need) => {
     if (ptr && cap >= need) return { ptr, cap };
-    if (ptr) exports.blood_free(ptr, cap);
     const next = Math.max(256, need);
     const p = exports.blood_alloc(next, 16) >>> 0;
     if (!p) throw new Error(`live: wasm alloc failed (${next} bytes)`);
+    if (ptr) exports.blood_free(ptr, cap);
     return { ptr: p, cap: next };
   };
   return {
@@ -170,14 +190,14 @@ export function wasmBridge(exports, handle, { feedExport = FEED_EXPORT, intentEx
       return feedFn(handle, inPtr, n.length, inPtr + n.length, d.length) | 0;
     },
     takeIntent(maxBytes = 4096) {
-      let need = Math.max(1, maxBytes);
+      let need = Math.max(1, Math.min(maxBytes, MAX_INTENT_BYTES));
       for (;;) {
         ({ ptr: outPtr, cap: outCap } = grow(outPtr, outCap, need));
         const n = takeFn(handle, outPtr, outCap) >>> 0;
         if (n === 0) return '';
         if (n === INTENT_TOO_SMALL) {
-          if (need >= 1 << 20) throw new RangeError('live: intent exceeds 1 MiB');
-          need *= 8;
+          if (need >= MAX_INTENT_BYTES) throw new RangeError(`live: intent exceeds ${MAX_INTENT_BYTES} bytes`);
+          need = Math.min(need * 8, MAX_INTENT_BYTES);
           continue;
         }
         if (n > outCap) throw new RangeError(`live: take_intent reported ${n} bytes for a ${outCap} byte buffer`);
@@ -192,21 +212,36 @@ export function wasmBridge(exports, handle, { feedExport = FEED_EXPORT, intentEx
   };
 }
 
-/** POSTs one intent JSON body. Returns true on 2xx. */
-export async function postIntent(url, json, { fetchImpl = fetch, signal, headers = {} } = {}) {
-  const res = await fetchImpl(url, {
+async function sendIntent(url, json, { fetchImpl = fetch, signal, headers = {} } = {}) {
+  return fetchImpl(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
     body: json,
     signal,
   });
+}
+
+/** POSTs one intent JSON body. Returns true on 2xx. */
+export async function postIntent(url, json, opts = {}) {
+  const res = await sendIntent(url, json, opts);
   return res.ok;
 }
 
-/** Drains one queued intent and POSTs it; returns the intent JSON or ''. */
+/**
+ * Drains one queued intent and POSTs it. Returns the intent JSON when the
+ * server answered 2xx, or '' when nothing was queued. A non-2xx response
+ * throws (with `err.status` and `err.intent`) so a lost intent is never
+ * reported as delivered.
+ */
 export async function drainIntent(bridge, url, opts = {}) {
   const json = bridge.takeIntent(opts.maxBytes);
   if (!json) return '';
-  await postIntent(url, json, opts);
+  const res = await sendIntent(url, json, opts);
+  if (!res.ok) {
+    const err = new Error(`live: intent POST failed with HTTP ${res.status}`);
+    err.status = res.status;
+    err.intent = json;
+    throw err;
+  }
   return json;
 }

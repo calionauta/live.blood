@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { connect, createSseParser, wasmBridge, INTENT_TOO_SMALL } from './live.js';
+import { connect, createSseParser, wasmBridge, drainIntent, INTENT_TOO_SMALL, MAX_INTENT_BYTES } from './live.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -88,12 +88,15 @@ function sseServer(handler) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
 }
 
-test('connect: a throwing onEvent callback rejects instead of reconnecting', async () => {
+test('connect: a throwing onEvent callback rejects, does not reconnect, and releases the stream', async () => {
   let hits = 0;
+  let closedResolve;
+  const closed = new Promise((r) => (closedResolve = r));
   const server = await sseServer((req, res) => {
     hits += 1;
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.write('event: live-patch\ndata: {}\n\n');
+    res.write('event: live-patch\ndata: {}\n\n'); // stays open
+    res.on('close', () => closedResolve(true));
   });
   const ctl = new AbortController();
   const boom = new Error('boom');
@@ -107,17 +110,21 @@ test('connect: a throwing onEvent callback rejects instead of reconnecting', asy
     (err) => err === boom,
   );
   assert.equal(hits, 1, 'no reconnect after a callback bug');
+  assert.equal(await Promise.race([closed, sleep(500).then(() => false)]), true, 'client released the stream');
   ctl.abort();
   server.closeAllConnections?.();
   await new Promise((r) => server.close(r));
 });
 
-test('connect: a non-SSE 200 response is fatal (no reconnect loop)', async () => {
+test('connect: a non-SSE 200 response is fatal and cancels the body', async () => {
   let hits = 0;
+  let closedResolve;
+  const closed = new Promise((r) => (closedResolve = r));
   const server = await sseServer((req, res) => {
     hits += 1;
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    res.end('<html>login</html>');
+    res.write('<html>login</html>'); // stays open to prove the client cancels
+    res.on('close', () => closedResolve(true));
   });
   const ctl = new AbortController();
   const statuses = [];
@@ -133,6 +140,7 @@ test('connect: a non-SSE 200 response is fatal (no reconnect loop)', async () =>
   );
   assert.equal(hits, 1, 'did not retry a misconfigured endpoint');
   assert.ok(statuses.includes('fatal'));
+  assert.equal(await Promise.race([closed, sleep(500).then(() => false)]), true, 'client cancelled the non-SSE body');
   ctl.abort();
   server.closeAllConnections?.();
   await new Promise((r) => server.close(r));
@@ -174,4 +182,103 @@ test('wasmBridge: reuses scratch memory, grows on INTENT_TOO_SMALL, reads intent
   const got = bridge.takeIntent(64);
   assert.equal(got.length, 20000, 'grew the out buffer on INTENT_TOO_SMALL');
   bridge.close();
+});
+
+test('wasmBridge: intent cap is exactly MAX_INTENT_BYTES; failed grow keeps buffers valid', () => {
+  const memory = new WebAssembly.Memory({ initial: 80 });
+  let next = 1024;
+  let allocs = 0;
+  let failAlloc = false;
+  let maxAlloc = 0;
+  let intent = '';
+  const liveAllocs = new Set();
+  const exports = {
+    memory,
+    blood_alloc(n) {
+      if (failAlloc) return 0;
+      allocs += 1;
+      const p = next;
+      next += (n + 15) & ~15;
+      maxAlloc = Math.max(maxAlloc, n);
+      liveAllocs.add(`${p}:${n}`);
+      return p;
+    },
+    blood_free(p, n) {
+      assert.ok(liveAllocs.delete(`${p}:${n}`), `free of live pointer ${p}:${n}`);
+    },
+    live_feed() { return 1; },
+    live_take_intent(handle, ptr, cap) {
+      const bytes = new TextEncoder().encode(intent);
+      if (bytes.length > cap) return INTENT_TOO_SMALL;
+      new Uint8Array(memory.buffer).set(bytes, ptr);
+      return bytes.length;
+    },
+  };
+  const bridge = wasmBridge(exports, 1n);
+  intent = 'a'.repeat(MAX_INTENT_BYTES);
+  assert.equal(bridge.takeIntent(4096).length, MAX_INTENT_BYTES);
+  assert.equal(maxAlloc, MAX_INTENT_BYTES, 'allocations end exactly at the cap');
+  intent = 'a'.repeat(MAX_INTENT_BYTES + 1);
+  assert.throws(() => bridge.takeIntent(4096), /exceeds/);
+  assert.throws(() => bridge.takeIntent(4 * MAX_INTENT_BYTES), /exceeds/, 'maxBytes is clamped to the cap');
+  assert.equal(maxAlloc, MAX_INTENT_BYTES, 'never allocates above the cap');
+
+  bridge.feed('a', 'b');
+  const allocsBefore = allocs;
+  failAlloc = true;
+  assert.throws(() => bridge.feed('x', 'y'.repeat(1000)), /alloc failed/);
+  failAlloc = false;
+  bridge.feed('a', 'c');
+  assert.equal(allocs, allocsBefore, 'reused the still-valid buffer after the failed grow');
+  bridge.close();
+  assert.equal(liveAllocs.size, 0, 'every buffer freed exactly once');
+});
+
+test('drainIntent: posts queued intent, surfaces failed POSTs, empty queue is ""', async () => {
+  const seen = [];
+  let status = 204;
+  const server = await sseServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      seen.push({ method: req.method, body: JSON.parse(body) });
+      res.writeHead(status).end();
+    });
+  });
+  const url = `http://127.0.0.1:${server.address().port}/intent`;
+  let queued = '';
+  const bridge = { takeIntent: () => { const q = queued; queued = ''; return q; } };
+  assert.equal(await drainIntent(bridge, url), '', 'nothing queued');
+  queued = '{"inc":1}';
+  assert.equal(await drainIntent(bridge, url), '{"inc":1}');
+  assert.deepEqual(seen, [{ method: 'POST', body: { inc: 1 } }]);
+  status = 503;
+  queued = '{"inc":2}';
+  await assert.rejects(
+    drainIntent(bridge, url),
+    (err) => err.status === 503 && err.intent === '{"inc":2}',
+  );
+  assert.deepEqual(seen[1], { method: 'POST', body: { inc: 2 } });
+  await new Promise((r) => server.close(r));
+});
+
+test('connect: retry delays are clamped to maxRetryMs from the first retry', async () => {
+  const server = await sseServer((req, res) => { res.writeHead(503).end(); });
+  const ctl = new AbortController();
+  const delays = [];
+  const done = connect({
+    url: `http://127.0.0.1:${server.address().port}/live`,
+    signal: ctl.signal,
+    retryMs: 1000,
+    maxRetryMs: 40,
+    onEvent: () => {},
+    onStatus: (s) => { if (s.state === 'error') delays.push(s.retryMs); },
+  });
+  await sleep(150);
+  ctl.abort();
+  await done;
+  server.closeAllConnections?.();
+  await new Promise((r) => server.close(r));
+  assert.ok(delays.length >= 2, `expected >=2 retries, got ${delays.length}`);
+  assert.ok(delays.every((d) => d >= 0 && d <= 40), `all reported delays <= maxRetryMs: ${delays}`);
 });
