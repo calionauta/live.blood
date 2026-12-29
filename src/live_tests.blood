@@ -1,0 +1,40 @@
+namespace live.tests
+
+@derive(std.Json, Eq)
+struct Counter {
+    count: i64
+    label: str
+}
+
+test "native snapshot round-trips through the SSE frame" {
+    let frame = live.encode(Counter { count: 3, label: "hi" }, live.Codec.Native, 7u64)
+    assert frame.contains("id: 7\n")
+    assert frame.contains("event: live-patch\n")
+    assert frame.contains("data: {\"count\":3")
+    let back = live.decode<Counter>("live-patch", "{\"count\":3,\"label\":\"hi\"}", live.Codec.Native)?
+    assert back == Counter { count: 3, label: "hi" }
+}
+
+test "datastar codec speaks datastar-patch-signals" {
+    let frame = live.encode(Counter { count: 1, label: "x" }, live.Codec.Datastar, 0u64)
+    assert !frame.contains("id: ")
+    assert frame.contains("event: datastar-patch-signals\n")
+    assert frame.contains("data: signals {\"count\":1")
+    let back = live.decode<Counter>("datastar-patch-signals", "signals {\"count\":1,\"label\":\"x\"}\nonlyIfMissing false", live.Codec.Datastar)?
+    assert back == Counter { count: 1, label: "x" }
+}
+
+test "wrong event, missing payload and invalid json fail fast" {
+    let r1: Result<Counter, live.Error> = try { let v = live.decode<Counter>("nope", "{}", live.Codec.Native)?; .Ok(v) } catch { e => .Err(e) }
+    assert match r1 { .Err(e) => e == live.Error.WrongEvent, .Ok(_) => false }
+
+    let r2: Result<Counter, live.Error> = try { let v = live.decode<Counter>("datastar-patch-signals", "onlyIfMissing true", live.Codec.Datastar)?; .Ok(v) } catch { e => .Err(e) }
+    assert match r2 { .Err(e) => e == live.Error.MissingPayload, .Ok(_) => false }
+
+    let r3: Result<Counter, live.Error> = try { let v = live.decode<Counter>("live-patch", "{oops", live.Codec.Native)?; .Ok(v) } catch { e => .Err(e) }
+    assert match r3 { .Err(e) => e == live.Error.InvalidJson, .Ok(_) => false }
+
+    // One event = one snapshot: two signals JSON docs in one event do not parse.
+    let r4: Result<Counter, live.Error> = try { let v = live.decode<Counter>("datastar-patch-signals", "signals {\"count\":1,\"label\":\"a\"}\nsignals {\"count\":2,\"label\":\"b\"}", live.Codec.Datastar)?; .Ok(v) } catch { e => .Err(e) }
+    assert match r4 { .Err(e) => e == live.Error.InvalidJson, .Ok(_) => false }
+}

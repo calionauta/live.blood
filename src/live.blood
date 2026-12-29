@@ -1,0 +1,73 @@
+/// Typed live state for Blood apps, carried as full snapshots over SSE.
+///
+/// The app owns its `Model`. The server publishes one full snapshot per event
+/// (`encode`), the client decodes it into the same `@derive(std.Json)` type
+/// (`decode`) and the app decides how to apply it. Transport (SSE reader,
+/// reconnect, POST intents) lives in `js/live.js`; this package is pure.
+namespace live
+
+/// Wire codec. `Native` uses this package's own event name; `Datastar` speaks
+/// `datastar-patch-signals`, so an HTML Datastar page can share the endpoint.
+@derive(Copy, Eq)
+pub enum Codec { Native, Datastar }
+
+@derive(Eq)
+pub enum Error { WrongEvent, MissingPayload, InvalidJson }
+
+pub fn Codec.event_name(c: Codec) -> str {
+    match c {
+        .Native => "live-patch"
+        .Datastar => "datastar-patch-signals"
+    }
+}
+
+/// One SSE frame carrying a full typed snapshot of `value`.
+pub fn encode<T: std.Json>(value: T, codec: Codec, id: u64) -> str {
+    let json = std.json.encode<T>(value)
+    let b = std.text.Builder.new()
+    if id > 0u64 { b.push_str("id: ${id}\n") }
+    b.push_str("event: ${codec.event_name()}\n")
+    match codec {
+        .Native => {
+            b.push_str("data: ")
+            b.push_str(json)
+            b.push_byte('\n')
+        }
+        .Datastar => {
+            b.push_str("data: signals ")
+            b.push_str(json)
+            b.push_byte('\n')
+        }
+    }
+    b.push_byte('\n')
+    b.finish()
+}
+
+/// Decode one received event (`name` + joined `data` payload) into `T`.
+/// One event carries one full snapshot; anything else fails fast.
+pub fn decode<T: std.Json>(name: str, data: str, codec: Codec) -> T fails { Error } {
+    if name != codec.event_name() { fail Error.WrongEvent }
+    let raw = match codec {
+        .Native => data.clone()
+        .Datastar => signals_payload(data)?
+    }
+    try {
+        std.json.decode<T>(raw)?
+    } catch {
+        _ => fail Error.InvalidJson
+    }
+}
+
+priv fn signals_payload(data: str) -> str fails { Error } {
+    let b = std.text.Builder.new()
+    let found = false
+    for line in data.split("\n") {
+        if line.starts_with("signals ") {
+            if found { b.push_byte('\n') }
+            b.push_str(line[8..line.len()].clone())
+            found = true
+        }
+    }
+    if !found { fail Error.MissingPayload }
+    b.finish()
+}

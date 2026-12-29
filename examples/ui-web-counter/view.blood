@@ -1,0 +1,42 @@
+/// live.blood spike client: SerumUI draws a Model that only changes through
+/// `live_feed` snapshots (SSE) or a local click that queues an intent to POST.
+namespace preview
+
+@derive(std.Json, Eq)
+pub struct Snapshot {
+    count: u64
+    label: str
+}
+
+pub struct Model {
+    count: u64 = 0
+    label: str = "clicks"
+    outbox: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Msg { Increment }
+
+pub fn draw(s: Model, mut v: ui.View<Msg>) {
+    let p = serum.palette(ui.tokens.Theme.Dark, serum.Pack.CrimsonNocturne)
+    v.key(.Char { ch: 'i' }, ui.Mods {}, Msg.Increment)
+    let root_style = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.all(20.0) })
+    v.col("root", ui.Box { gap: 14.0, style: root_style }) { mut v =>
+        serum.components.number_ticker(mut v, "counter", s.count, s.label, p)
+        serum.components.button(
+            mut v, "inc", "Increment",
+            serum.components.ButtonSpec { kind: .Primary, size: .Md },
+            p, Msg.Increment,
+        )
+    }
+}
+
+pub fn on(mut s: Model, move change: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match change {
+        Msg.Increment => {
+            s.count += 1
+            s.outbox = if s.outbox == "" { "{\"inc\":1}" } else { s.outbox.clone() }
+        }
+    }
+    cmds
+}
