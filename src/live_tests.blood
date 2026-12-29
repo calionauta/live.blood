@@ -6,35 +6,37 @@ struct Counter {
     label: str
 }
 
-test "native snapshot round-trips through the SSE frame" {
+test "native snapshot round-trips through the exact SSE frame" {
     let frame = live.encode(Counter { count: 3, label: "hi" }, live.Codec.Native, 7u64)
-    assert frame.contains("id: 7\n")
-    assert frame.contains("event: live-patch\n")
-    assert frame.contains("data: {\"count\":3")
+    assert frame == "id: 7\nevent: live-patch\ndata: {\"count\":3,\"label\":\"hi\"}\n\n"
     let back = live.decode<Counter>("live-patch", "{\"count\":3,\"label\":\"hi\"}", live.Codec.Native)?
     assert back == Counter { count: 3, label: "hi" }
 }
 
-test "datastar codec speaks datastar-patch-signals" {
+test "datastar codec speaks the datastar-patch-signals frame" {
     let frame = live.encode(Counter { count: 1, label: "x" }, live.Codec.Datastar, 0u64)
-    assert !frame.contains("id: ")
-    assert frame.contains("event: datastar-patch-signals\n")
-    assert frame.contains("data: signals {\"count\":1")
+    assert frame == "event: datastar-patch-signals\ndata: signals {\"count\":1,\"label\":\"x\"}\n\n"
     let back = live.decode<Counter>("datastar-patch-signals", "signals {\"count\":1,\"label\":\"x\"}\nonlyIfMissing false", live.Codec.Datastar)?
     assert back == Counter { count: 1, label: "x" }
 }
 
-test "wrong event, missing payload and invalid json fail fast" {
+test "wrong event, missing payload and invalid json fail fast with codes" {
     let r1: Result<Counter, live.Error> = try { let v = live.decode<Counter>("nope", "{}", live.Codec.Native)?; .Ok(v) } catch { e => .Err(e) }
-    assert match r1 { .Err(e) => e == live.Error.WrongEvent, .Ok(_) => false }
+    let e1 = match r1 { .Err(e) => e.code(), .Ok(_) => "" }
+    assert e1 == "WRONG_EVENT"
 
-    let r2: Result<Counter, live.Error> = try { let v = live.decode<Counter>("datastar-patch-signals", "onlyIfMissing true", live.Codec.Datastar)?; .Ok(v) } catch { e => .Err(e) }
+    let r2: Result<Counter, live.Error> = try { let v = live.decode<Counter>("datastar-patch-signals", "nonsense line", live.Codec.Datastar)?; .Ok(v) } catch { e => .Err(e) }
     assert match r2 { .Err(e) => e == live.Error.MissingPayload, .Ok(_) => false }
 
     let r3: Result<Counter, live.Error> = try { let v = live.decode<Counter>("live-patch", "{oops", live.Codec.Native)?; .Ok(v) } catch { e => .Err(e) }
-    assert match r3 { .Err(e) => e == live.Error.InvalidJson, .Ok(_) => false }
+    assert match r3 { .Err(e) => e.code() == "INVALID_JSON", .Ok(_) => false }
 
     // One event = one snapshot: two signals JSON docs in one event do not parse.
     let r4: Result<Counter, live.Error> = try { let v = live.decode<Counter>("datastar-patch-signals", "signals {\"count\":1,\"label\":\"a\"}\nsignals {\"count\":2,\"label\":\"b\"}", live.Codec.Datastar)?; .Ok(v) } catch { e => .Err(e) }
     assert match r4 { .Err(e) => e == live.Error.InvalidJson, .Ok(_) => false }
+}
+
+test "onlyIfMissing true is refused instead of silently applied" {
+    let r: Result<Counter, live.Error> = try { let v = live.decode<Counter>("datastar-patch-signals", "signals {\"count\":1,\"label\":\"a\"}\nonlyIfMissing true", live.Codec.Datastar)?; .Ok(v) } catch { e => .Err(e) }
+    assert match r { .Err(e) => e.code() == "UNSUPPORTED_DIRECTIVE", .Ok(_) => false }
 }

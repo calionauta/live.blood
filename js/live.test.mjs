@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { connect, createSseParser } from './live.js';
+import { connect, createSseParser, wasmBridge, INTENT_TOO_SMALL } from './live.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -81,4 +81,97 @@ test('connect: HTTP error retries and aborts cleanly', async () => {
   await new Promise((r) => server.close(r));
   assert.ok(hits >= 2, 'client retried after 503');
   assert.equal(statuses.at(-1), 'closed');
+});
+
+function sseServer(handler) {
+  const server = createServer(handler);
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
+}
+
+test('connect: a throwing onEvent callback rejects instead of reconnecting', async () => {
+  let hits = 0;
+  const server = await sseServer((req, res) => {
+    hits += 1;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('event: live-patch\ndata: {}\n\n');
+  });
+  const ctl = new AbortController();
+  const boom = new Error('boom');
+  await assert.rejects(
+    connect({
+      url: `http://127.0.0.1:${server.address().port}/live`,
+      signal: ctl.signal,
+      retryMs: 10,
+      onEvent: () => { throw boom; },
+    }),
+    (err) => err === boom,
+  );
+  assert.equal(hits, 1, 'no reconnect after a callback bug');
+  ctl.abort();
+  server.closeAllConnections?.();
+  await new Promise((r) => server.close(r));
+});
+
+test('connect: a non-SSE 200 response is fatal (no reconnect loop)', async () => {
+  let hits = 0;
+  const server = await sseServer((req, res) => {
+    hits += 1;
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<html>login</html>');
+  });
+  const ctl = new AbortController();
+  const statuses = [];
+  await assert.rejects(
+    connect({
+      url: `http://127.0.0.1:${server.address().port}/live`,
+      signal: ctl.signal,
+      retryMs: 10,
+      onEvent: () => {},
+      onStatus: (s) => statuses.push(s.state),
+    }),
+    /text\/event-stream/,
+  );
+  assert.equal(hits, 1, 'did not retry a misconfigured endpoint');
+  assert.ok(statuses.includes('fatal'));
+  ctl.abort();
+  server.closeAllConnections?.();
+  await new Promise((r) => server.close(r));
+});
+
+test('wasmBridge: reuses scratch memory, grows on INTENT_TOO_SMALL, reads intents', () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  let next = 1024;
+  let allocs = 0;
+  let feed = null;
+  let intent = '';
+  const exports = {
+    memory,
+    blood_alloc(n) { allocs += 1; const p = next; next += (n + 15) & ~15; return p; },
+    blood_free() {},
+    live_feed(handle, np, nl, dp, dl) {
+      const u8 = new Uint8Array(memory.buffer);
+      const name = new TextDecoder().decode(u8.slice(np, np + nl));
+      const data = new TextDecoder().decode(u8.slice(dp, dp + dl));
+      feed = { handle, name, data };
+      return 1;
+    },
+    live_take_intent(handle, ptr, cap) {
+      const bytes = new TextEncoder().encode(intent);
+      if (bytes.length > cap) return INTENT_TOO_SMALL;
+      new Uint8Array(memory.buffer).set(bytes, ptr);
+      return bytes.length;
+    },
+  };
+  const bridge = wasmBridge(exports, 9n);
+  assert.equal(bridge.feed('live-patch', '{"n":1}'), 1);
+  const firstAllocs = allocs;
+  bridge.feed('live-patch', '{"n":2}');
+  assert.equal(allocs, firstAllocs, 'scratch buffer reused across feeds');
+  assert.deepEqual(feed, { handle: 9n, name: 'live-patch', data: '{"n":2}' });
+
+  assert.equal(bridge.takeIntent(), '', 'empty intent');
+  intent = 'x'.repeat(20000);
+  const got = bridge.takeIntent(64);
+  assert.equal(got.length, 20000, 'grew the out buffer on INTENT_TOO_SMALL');
+  bridge.close();
 });

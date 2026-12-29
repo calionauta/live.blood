@@ -29,15 +29,15 @@ One event carries **one full snapshot** of the struct.
 `live.decode<T>(name, data, codec)` decodes one received event into `T` and
 fails fast with `live.Error`:
 
-- `WrongEvent` — the event name does not match the codec
-- `MissingPayload` — Datastar event with no `signals ` data line
-- `InvalidJson` — payload does not decode into `T` (including two separate
-  JSON documents jammed into one event)
+- `WrongEvent` (`WRONG_EVENT`) — the event name does not match the codec
+- `MissingPayload` (`MISSING_SIGNALS`) — Datastar event with no `signals ` data line
+- `UnsupportedDirective` (`UNSUPPORTED_DIRECTIVE`) — `onlyIfMissing` other than `false` (merge-only semantics are not applied client-side, so it is refused instead of silently ignored)
+- `InvalidJson` (`INVALID_JSON`) — payload does not decode into `T` (including two separate JSON documents jammed into one event)
 
-The Datastar codec ignores other data lines (`onlyIfMissing`, etc.) and joins
-multi-line JSON payloads with `\n`. There is no merge-patch application: the
-server sends the whole struct; a Datastar HTML page consuming the same
-endpoint still merges it correctly.
+`live.Error.code(e)` returns the stable string form. The Datastar codec joins
+multi-line JSON payloads with `\n` and ignores unknown data lines. There is no
+merge-patch application: the server sends the whole struct; a Datastar HTML page
+consuming the same endpoint still merges it correctly.
 
 ## Wasm contract (`ui.web`)
 
@@ -48,28 +48,38 @@ app wrapper (see `examples/ui-web-counter/frame.blood`):
 ```blood
 // name/data are the SSE event name and joined data payload (UTF-8 slices)
 @export("live_feed")
-pub fn live_feed(handle: u64, name: [u8], data: [u8]) -> u32
+pub fn live_feed(handle: u64, name: [u8], data: [u8]) -> u32   // 1 = applied, 0 = rejected
 
-// drains the app's queued intent JSON into `out` (returns bytes written, 0 = none)
+// drains the app's queued intent JSON into `out`.
+// returns bytes written; 0 = no intent; 0xFFFFFFFF = buffer too small
 @export("live_take_intent")
 pub fn live_take_intent(handle: u64, mut out: [u8]) -> u32
 ```
 
-Host side:
+Host side (`wasmBridge` reuses two scratch buffers — no allocation per event —
+and grows the intent buffer when the app answers `0xFFFFFFFF`):
 
 ```js
-import { connect, feedWasm, takeIntent, postIntent } from './js/live.js'
+import { connect, wasmBridge, drainIntent } from './js/live.js'
 
+const bridge = wasmBridge(exports, handle)
 const ctl = new AbortController()
 connect({
   url: '/sse',
   signal: ctl.signal,
-  onEvent: (ev) => feedWasm(exports, handle, ev.event, ev.data),
+  onEvent: (ev) => { if (!bridge.feed(ev.event, ev.data)) console.warn('rejected patch', ev.event) },
 })
 // after each frame step that handled input:
-const intent = takeIntent(exports, handle)
-if (intent) await postIntent('/intent', intent)
+await drainIntent(bridge, '/intent')
 ```
+
+`connect()` fails fast (rejects) when the response is not `text/event-stream`
+(misconfigured endpoint, 200 HTML login page) or when `onEvent` throws — a
+callback bug must not become a reconnect loop. Transient HTTP failures and
+closed streams retry with jittered exponential backoff.
+
+**Reconnect policy:** the server sends the current full snapshot on every
+(re)connect; no `Last-Event-ID` replay is attempted.
 
 **Getting the frame to redraw (has to be done by the app wrapper).** A patch
 arrives outside any UI event, so `ui.web` will not rebuild the view on its own.
@@ -83,25 +93,47 @@ s.surface.win.pending = s.surface.win.pending.join(
 ## Layout
 
 ```
-src/live.blood        Codec, Error, encode<T>, decode<T>
-src/live_tests.blood  codec round-trips and failure cases
-js/live.js            SSE parser/reconnect, Wasm bridge, intent POST
-js/live.test.mjs      node --test (SSE parser, reconnect, 503 retry)
+src/live.blood        Codec, Error (+ .code()), encode<T>, decode<T>
+src/live_tests.blood  exact frame text, round-trips, failure codes
+js/live.js            SSE parser/reconnect, wasmBridge, intent POST
 examples/ui-web-counter/  spike: SerumUI + ui.web + live, headless Node test
 ```
+
+## Use with Datastar HTML pages
+
+A Blood server can feed an HTML Datastar page and a Blood client from the same
+route: send `live.encode(snapshot, live.Codec.Datastar, id)` as the SSE body and
+serve `datastar.js` (from `datastar.blood`'s embedded bundle). The frame is
+byte-compatible with `datastar.blood`'s `SseWriter.patch_signals` — verified by a
+cross-workspace test where `live.decode` consumes the event produced by
+`datastar.patch_signals_sse_event` and the `live.encode` frame carries the same
+event/data the SDK writer sends.
+
+```blood
+let frame = live.encode(snapshot, live.Codec.Datastar, seq)
+// http: write `frame` as one text/event-stream chunk
+```
+
+Native (non-Wasm) Blood clients need no JS: read the SSE stream with
+`pkg/http` and call `live.decode<T>(event_name, data, live.Codec.Native)` per
+event; `live.encode<T>` is all the server side needs.
 
 ## Status (spike, 2026-12-29)
 
 Verified headlessly in Node against a real Blood v0.0.25 Wasm build:
 
 - `ui.web` + SerumUI (`number_ticker`, `button`) builds to a **zero-import**
-  Wasm module (892,073 bytes unoptimized; includes `std`, `ui`, `ui.web`,
+  Wasm module (893,539 bytes unoptimized; includes `std`, `ui`, `ui.web`,
   `serumui`, `motion`).
 - SSE snapshot → `live_feed` → SerumUI redraw works; key event → reducer →
   `live_take_intent` → POST intent → server broadcast → SSE → redraw works.
 - Reconnect after a closed stream resumes; 2000 patches leave linear memory
-  unchanged.
-- The Datastar codec consumes a hand-written `datastar-patch-signals` frame.
+  unchanged (`wasmBridge` reuses scratch buffers).
+- The Datastar codec consumes a hand-written `datastar-patch-signals` frame and
+the event emitted by `datastar.blood`'s `SseWriter`.
+- 4 Blood tests, 7 JS tests (`node --test js/live.test.mjs`), 1 headless Wasm
+test, plus a cross-workspace compatibility run against `datastar.blood` (32
+tests).
 
 Not verified yet: a real browser canvas render, a Blood `pkg/http` SSE server
 (example uses a Node server), and a live `datastar.blood` endpoint.

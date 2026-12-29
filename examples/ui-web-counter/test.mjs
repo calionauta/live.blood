@@ -3,7 +3,7 @@
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
-import { connect, feedWasm, takeIntent, postIntent } from '../../js/live.js';
+import { connect, wasmBridge, postIntent } from '../../js/live.js';
 
 const wasmPath = new URL('./out/surface.wasm', import.meta.url);
 const bytes = await readFile(wasmPath);
@@ -32,8 +32,10 @@ function step(kind = 1, mods = 0, a = 0, b = 0) {
   return new TextDecoder().decode(new Uint8Array(mem(), textPtr, Math.min(n, 8192)));
 }
 
+const bridge = wasmBridge(e, handle);
+
 function feed(name, data) {
-  return feedWasm(e, handle, name, data);
+  return bridge.feed(name, data);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -46,9 +48,9 @@ assert.match(text1, /Increment/, 'SerumUI button renders its label');
 
 // --- S4: key event -> reducer -> intent outbox -> export ---------------------
 step(7, 0, 105, 0); // EV_KEY a=105 ('i')
-const intent = takeIntent(e, handle);
+const intent = bridge.takeIntent();
 assert.equal(intent, '{"inc":1}', 'take_intent drains the queued intent');
-assert.equal(takeIntent(e, handle), '', 'outbox is empty after drain');
+assert.equal(bridge.takeIntent(), '', 'outbox is empty after drain');
 assert.match(step(), /43/, 'the local click incremented the drawn model');
 
 // --- S2: real SSE relay + reconnect + intents over HTTP ----------------------
@@ -105,7 +107,7 @@ assert.match(step(), /from-server/, 'server snapshot reached the drawn model');
 
 // intent path: local keypress -> take_intent -> POST -> server broadcasts -> SSE -> feed
 step(7, 0, 105, 0);
-const queued = takeIntent(e, handle);
+const queued = bridge.takeIntent();
 assert.equal(queued, '{"inc":1}');
 assert.equal(await postIntent(`${base}/intent`, queued), true);
 const deadline2 = Date.now() + 3000;
@@ -148,6 +150,7 @@ for (let i = 0; i < 2000; i++) feed('live-patch', JSON.stringify({ count: i, lab
 const after = e.memory.buffer.byteLength;
 step();
 assert.equal(after, before, 'linear memory did not grow across 2000 patches');
+bridge.close();
 
 console.log(JSON.stringify({
   wasmBytes: bytes.byteLength,

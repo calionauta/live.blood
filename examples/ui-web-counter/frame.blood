@@ -170,7 +170,7 @@ pub fn live_take_intent(handle: u64, mut out: [u8]) -> u32 {
     if s.model.outbox == "" { return 0u32 }
     let bytes: [u8] = s.model.outbox
     let n = bytes.len()
-    if n > out.len() { return 0u32 }
+    if n > out.len() { return 4294967295u32 }
     for i in 0u64..n { out[i] = bytes[i] }
     s.model.outbox = ""
     n.to_u32()

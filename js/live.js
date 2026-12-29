@@ -1,69 +1,65 @@
-// live.js — zero-dependency SSE transport for typed live state in Blood ui.web apps.
-// It only moves bytes: SSE reader with reconnect, POST of intents, and the
-// bridge that hands an event to a zero-import Wasm export (`live_feed`).
+// live.js — zero-dependency SSE transport for typed live state in Blood apps.
+// Works in browsers and Node 22+.
+//
+// Contract with a zero-import `ui.web` Wasm app:
+//   live_feed(handle, namePtr, nameLen, dataPtr, dataLen) -> u32  (1 = applied, 0 = rejected)
+//   live_take_intent(handle, outPtr, outCap) -> u32  (bytes written; 0 = none; 0xFFFFFFFF = too small)
+//
+// Reconnect policy: the server is expected to send the current full snapshot on
+// every (re)connect. No Last-Event-ID replay is attempted.
 
-const encoder = new TextEncoder()
-const decoder = new TextDecoder()
+export const FEED_EXPORT = 'live_feed';
+export const INTENT_EXPORT = 'live_take_intent';
+export const INTENT_TOO_SMALL = 0xffffffff;
 
-const DEFAULT_RETRY_MS = 1000
-const MAX_RETRY_MS = 15000
+const DEFAULT_RETRY_MS = 1000;
+const MAX_RETRY_MS = 15000;
 
-/**
- * Incremental SSE parser. Calls `onEvent({ event, data, id })` on each dispatch.
- * Returns a function that consumes decoded text chunks.
- */
-export function createSseParser(onEvent) {
-  let buf = ''
-  let event = ''
-  let data = []
-  let id = ''
-  return (chunk) => {
-    buf += chunk
-    let start = 0
-    let idx
-    while ((idx = buf.indexOf('\n', start)) !== -1) {
-      let line = buf.slice(start, idx)
-      start = idx + 1
-      if (line.endsWith('\r')) line = line.slice(0, -1)
-      if (line === '') {
-        if (data.length > 0) {
-          onEvent({ event: event || 'message', data: data.join('\n'), id })
-        }
-        event = ''
-        data = []
-        continue
-      }
-      if (line.startsWith(':')) continue
-      const colon = line.indexOf(':')
-      const field = colon === -1 ? line : line.slice(0, colon)
-      let value = colon === -1 ? '' : line.slice(colon + 1)
-      if (value.startsWith(' ')) value = value.slice(1)
-      if (field === 'event') event = value
-      else if (field === 'data') data.push(value)
-      else if (field === 'id') id = value
-    }
-    buf = buf.slice(start)
+class CallbackError extends Error {
+  constructor(cause) {
+    super('live: onEvent callback threw', { cause });
+    this.name = 'CallbackError';
   }
 }
 
-function sleep(ms, signal) {
-  return new Promise((resolve) => {
-    if (signal.aborted) return resolve()
-    const onAbort = () => {
-      clearTimeout(timer)
-      resolve()
+/** Incremental SSE parser: returns `feed(chunk)`; dispatches `{event, data, id}`. */
+export function createSseParser(onEvent) {
+  let buf = '';
+  let event = '';
+  let data = [];
+  let id = '';
+  return (chunk) => {
+    buf += chunk;
+    let start = 0;
+    let idx;
+    while ((idx = buf.indexOf('\n', start)) !== -1) {
+      let line = buf.slice(start, idx);
+      start = idx + 1;
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      if (line === '') {
+        if (data.length) onEvent({ event: event || 'message', data: data.join('\n'), id });
+        event = '';
+        data = [];
+        continue;
+      }
+      if (line.startsWith(':')) continue;
+      const c = line.indexOf(':');
+      const field = c === -1 ? line : line.slice(0, c);
+      let value = c === -1 ? '' : line.slice(c + 1);
+      if (value.startsWith(' ')) value = value.slice(1);
+      if (field === 'event') event = value;
+      else if (field === 'data') data.push(value);
+      else if (field === 'id') id = value;
     }
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
+    buf = buf.slice(start);
+  };
 }
 
 /**
- * Connects to an SSE endpoint and keeps reconnecting until `signal` aborts.
- * `onEvent` receives every dispatched event; `onStatus` receives state changes.
+ * Connects to an SSE endpoint and dispatches each event to `onEvent`.
+ * Retries transient failures with jittered backoff until `signal` aborts.
+ * Fails fast (rejects) when the stream is not text/event-stream or when the
+ * `onEvent` callback throws (a bug must not turn into a reconnect loop).
  */
 export async function connect({
   url,
@@ -73,105 +69,144 @@ export async function connect({
   fetchImpl = fetch,
   retryMs = DEFAULT_RETRY_MS,
   maxRetryMs = MAX_RETRY_MS,
+  headers = {},
 }) {
-  const ctl = new AbortController()
-  const onAbort = () => ctl.abort()
+  if (typeof onEvent !== 'function') throw new TypeError('live: connect needs onEvent');
+  const ctl = new AbortController();
+  const onAbort = () => ctl.abort();
   if (signal) {
-    if (signal.aborted) return
-    signal.addEventListener('abort', onAbort, { once: true })
+    if (signal.aborted) return;
+    signal.addEventListener('abort', onAbort, { once: true });
   }
-  let backoff = retryMs
+  const sleep = (ms) => new Promise((resolve) => {
+    if (ctl.signal.aborted) return resolve();
+    const done = () => { clearTimeout(t); ctl.signal.removeEventListener('abort', done); resolve(); };
+    const t = setTimeout(done, ms);
+    ctl.signal.addEventListener('abort', done, { once: true });
+  });
+  let backoff = retryMs;
   try {
     while (!ctl.signal.aborted) {
-      onStatus({ state: 'connecting' })
+      onStatus({ state: 'connecting' });
       try {
         const res = await fetchImpl(url, {
-          headers: { accept: 'text/event-stream' },
+          headers: { accept: 'text/event-stream', ...headers },
           signal: ctl.signal,
-        })
-        if (!res.ok || !res.body) throw new Error(`live: SSE HTTP ${res.status}`)
-        onStatus({ state: 'open' })
-        backoff = retryMs
-        const read = createSseParser((ev) => {
-          backoff = retryMs
-          onEvent(ev)
-        })
-        const reader = res.body.getReader()
-        while (true) {
-          const { value, done } = await reader.read()
-          if (done) break
-          read(decoder.decode(value, { stream: true }))
+        });
+        if (!res.ok || !res.body) throw new Error(`live: SSE HTTP ${res.status}`);
+        const ct = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        if (ct !== 'text/event-stream') {
+          const err = new Error(`live: expected text/event-stream, got '${ct || 'none'}'`);
+          err.fatal = true;
+          throw err;
         }
-        read(decoder.decode())
-        if (!ctl.signal.aborted) onStatus({ state: 'reconnect', retryMs: backoff })
-      } catch (error) {
-        if (ctl.signal.aborted) break
-        onStatus({ state: 'error', error, retryMs: backoff })
+        onStatus({ state: 'open' });
+        backoff = retryMs;
+        const read = createSseParser((ev) => {
+          backoff = retryMs;
+          try { onEvent(ev); } catch (err) { throw new CallbackError(err); }
+        });
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          read(dec.decode(value, { stream: true }));
+        }
+        read(dec.decode());
+        onStatus({ state: 'reconnect' });
+      } catch (err) {
+        if (err instanceof CallbackError) {
+          onStatus({ state: 'fatal', error: err.cause });
+          throw err.cause;
+        }
+        if (ctl.signal.aborted) break;
+        if (err && err.fatal) {
+          onStatus({ state: 'fatal', error: err });
+          throw err;
+        }
+        onStatus({ state: 'error', error: err, retryMs: backoff });
       }
-      await sleep(backoff, ctl.signal)
-      backoff = Math.min(backoff * 2, maxRetryMs)
+      await sleep(Math.round(backoff * (0.9 + Math.random() * 0.2)));
+      backoff = Math.min(backoff * 2, maxRetryMs);
     }
   } finally {
-    if (signal) signal.removeEventListener('abort', onAbort)
-    onStatus({ state: 'closed' })
+    if (signal) signal.removeEventListener('abort', onAbort);
+    onStatus({ state: 'closed' });
   }
 }
 
-/** Allocs a scratch buffer, copies UTF-8 into Wasm memory and frees it. */
-function withUtf8(exports, parts, fn) {
-  const encoded = parts.map((p) => encoder.encode(p))
-  const total = Math.max(1, encoded.reduce((n, b) => n + b.length, 0))
-  const ptr = exports.blood_alloc(total, 16) >>> 0
-  if (!ptr) throw new Error('live: wasm alloc failed')
-  const mem = new Uint8Array(exports.memory.buffer, ptr, total)
-  let at = 0
-  const offsets = encoded.map((b) => {
-    mem.set(b, at)
-    const o = at
-    at += b.length
-    return o
-  })
-  try {
-    return fn(ptr, offsets, encoded)
-  } finally {
-    exports.blood_free(ptr, total)
+/**
+ * Bridge to a `ui.web` Wasm app. Reuses two scratch buffers (no per-event
+ * allocation after warmup). `feed` returns the Wasm export's u32 (1 = applied,
+ * 0 = rejected); `takeIntent` drains one intent JSON or returns ''.
+ */
+export function wasmBridge(exports, handle, { feedExport = FEED_EXPORT, intentExport = INTENT_EXPORT } = {}) {
+  const feedFn = exports[feedExport];
+  const takeFn = exports[intentExport];
+  if (typeof feedFn !== 'function' || typeof takeFn !== 'function') {
+    throw new TypeError(`live: wasm exports must provide ${feedExport} and ${intentExport}`);
   }
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  let inPtr = 0, inCap = 0, outPtr = 0, outCap = 0;
+  const grow = (ptr, cap, need) => {
+    if (ptr && cap >= need) return { ptr, cap };
+    if (ptr) exports.blood_free(ptr, cap);
+    const next = Math.max(256, need);
+    const p = exports.blood_alloc(next, 16) >>> 0;
+    if (!p) throw new Error(`live: wasm alloc failed (${next} bytes)`);
+    return { ptr: p, cap: next };
+  };
+  return {
+    feed(name, data) {
+      const n = enc.encode(name);
+      const d = enc.encode(data);
+      const total = Math.max(1, n.length + d.length);
+      ({ ptr: inPtr, cap: inCap } = grow(inPtr, inCap, total));
+      const view = new Uint8Array(exports.memory.buffer, inPtr, total);
+      view.set(n, 0);
+      view.set(d, n.length);
+      return feedFn(handle, inPtr, n.length, inPtr + n.length, d.length) | 0;
+    },
+    takeIntent(maxBytes = 4096) {
+      let need = Math.max(1, maxBytes);
+      for (;;) {
+        ({ ptr: outPtr, cap: outCap } = grow(outPtr, outCap, need));
+        const n = takeFn(handle, outPtr, outCap) >>> 0;
+        if (n === 0) return '';
+        if (n === INTENT_TOO_SMALL) {
+          if (need >= 1 << 20) throw new RangeError('live: intent exceeds 1 MiB');
+          need *= 8;
+          continue;
+        }
+        if (n > outCap) throw new RangeError(`live: take_intent reported ${n} bytes for a ${outCap} byte buffer`);
+        return dec.decode(new Uint8Array(exports.memory.buffer, outPtr, n));
+      }
+    },
+    close() {
+      if (inPtr) exports.blood_free(inPtr, inCap);
+      if (outPtr) exports.blood_free(outPtr, outCap);
+      inPtr = outPtr = inCap = outCap = 0;
+    },
+  };
 }
 
-/** Hands one event to the app's `live_feed(handle, name, data)` export. */
-export function feedWasm(exports, handle, name, data) {
-  return withUtf8(exports, [name, data], (ptr, [nOff, dOff], [n, d]) =>
-    exports.live_feed(handle, ptr + nOff, n.length, ptr + dOff, d.length) | 0,
-  )
-}
-
-/** Reads and clears the app's pending intent JSON (`live_take_intent`), if any. */
-export function takeIntent(exports, handle, maxBytes = 4096) {
-  const cap = Math.max(1, maxBytes)
-  const ptr = exports.blood_alloc(cap, 16) >>> 0
-  if (!ptr) throw new Error('live: wasm alloc failed')
-  try {
-    const n = exports.live_take_intent(handle, ptr, cap) >>> 0
-    if (!n) return ''
-    return decoder.decode(new Uint8Array(exports.memory.buffer, ptr, n).slice())
-  } finally {
-    exports.blood_free(ptr, cap)
-  }
-}
-
-/** POSTs one intent JSON body. */
-export async function postIntent(url, json, fetchImpl = fetch) {
+/** POSTs one intent JSON body. Returns true on 2xx. */
+export async function postIntent(url, json, { fetchImpl = fetch, signal, headers = {} } = {}) {
   const res = await fetchImpl(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
     body: json,
-  })
-  return res.ok
+    signal,
+  });
+  return res.ok;
 }
 
-/** Sends the app's pending intent, if it queued one; returns whether it did. */
-export async function drainIntent(url, exports, handle, fetchImpl = fetch, maxBytes = 4096) {
-  const json = takeIntent(exports, handle, maxBytes)
-  if (!json) return false
-  return postIntent(url, json, fetchImpl)
+/** Drains one queued intent and POSTs it; returns the intent JSON or ''. */
+export async function drainIntent(bridge, url, opts = {}) {
+  const json = bridge.takeIntent(opts.maxBytes);
+  if (!json) return '';
+  await postIntent(url, json, opts);
+  return json;
 }

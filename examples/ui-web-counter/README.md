@@ -28,7 +28,7 @@ its `std`, `pkg/ui`, `pkg/ui/web`, `pkg/motion`, `pkg/gpu`, ...).
 2. `live-patch` snapshot → SerumUI draws the patched value (`42`, `clicks`,
    `Increment`).
 3. Key event `'i'` → reducer increments the model and queues `{"inc":1}`;
-   `live_take_intent` drains it; next draw shows `43`.
+   `live_take_intent` drains it (bridge reuses buffers); next draw shows `43`.
 4. Real SSE server: snapshot arrives, stream closes, client reconnects and
    receives it again.
 5. Intent round-trip: key → `take_intent` → `POST /intent` → server broadcast
@@ -46,6 +46,9 @@ its `std`, `pkg/ui`, `pkg/ui/web`, `pkg/motion`, `pkg/gpu`, ...).
   `allow_callbacks: ["blood_ui_live_relayout_cb"]` is not needed on the Wasm
   path.
 - `live.Codec.Datastar` needs no Datastar dependency: it is an event name, a
-  `signals ` prefix, and a whole-struct decode.
+  `signals ` prefix, and a whole-struct decode. `onlyIfMissing` other than
+  `false` is refused (`UNSUPPORTED_DIRECTIVE`) instead of silently applied.
+- `live_take_intent` must answer `0xFFFFFFFF` when `out` is too small; the JS
+  bridge sees the sentinel, grows the buffer and retries.
 - The stub server here is Node; a Blood `pkg/http` server is the next step.
 - Browser canvas rendering of this module was not exercised (headless only).

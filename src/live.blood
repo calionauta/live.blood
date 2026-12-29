@@ -12,7 +12,17 @@ namespace live
 pub enum Codec { Native, Datastar }
 
 @derive(Eq)
-pub enum Error { WrongEvent, MissingPayload, InvalidJson }
+pub enum Error { WrongEvent, MissingPayload, UnsupportedDirective, InvalidJson }
+
+/// Machine-readable error name (stable string form for logs and clients).
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .WrongEvent => "WRONG_EVENT"
+        .MissingPayload => "MISSING_SIGNALS"
+        .UnsupportedDirective => "UNSUPPORTED_DIRECTIVE"
+        .InvalidJson => "INVALID_JSON"
+    }
+}
 
 pub fn Codec.event_name(c: Codec) -> str {
     match c {
@@ -66,6 +76,10 @@ priv fn signals_payload(data: str) -> str fails { Error } {
             if found { b.push_byte('\n') }
             b.push_str(line[8..line.len()].clone())
             found = true
+        } else if line.starts_with("onlyIfMissing") {
+            // Merge-only semantics are not applied on the client; refuse to lie.
+            let rest = line[13..line.len()].trim_start()
+            if rest != "false" { fail Error.UnsupportedDirective }
         }
     }
     if !found { fail Error.MissingPayload }
