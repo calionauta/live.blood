@@ -232,3 +232,45 @@ test "drain_intent_str copies bytes and preserves outbox when too small" {
     assert std.bytes.eq(big[0u64..n.to_u64()], b"{\"inc\":1}")
     assert outbox == ""
 }
+
+test "onlyIfMissing requires directive boundary and refuses bare directive" {
+    let bare: Result<Counter, live.Error> = try { let v = live.decode<Counter>("datastar-patch-signals", "signals {\"count\":1,\"label\":\"a\"}\nonlyIfMissing", live.Codec.Datastar)?; .Ok(v) } catch { e => .Err(e) }
+    assert match bare { .Err(e) => e == live.Error.UnsupportedDirective, .Ok(_) => false }
+
+    let tabbed = live.decode<Counter>("datastar-patch-signals", "signals {\"count\":2,\"label\":\"b\"}\nonlyIfMissing\tfalse", live.Codec.Datastar)?
+    assert tabbed == Counter { count: 2, label: "b" }
+
+    let extra = live.decode<Counter>("datastar-patch-signals", "signals {\"count\":3,\"label\":\"c\"}\nonlyIfMissingExtra true\nonlyIfMissingfalse", live.Codec.Datastar)?
+    assert extra == Counter { count: 3, label: "c" }
+}
+
+test "write and write_data handle fresh Bytes.new for small and large payloads" {
+    let small_c = Counter { count: 1, label: "ok" }
+    let b1 = std.bytes.Bytes.new()
+    live.write(mut b1, small_c, .Datastar, 9u64)
+    assert std.bytes.eq(b1.view_of(), live.encode(small_c, .Datastar, 9u64))
+
+    let b2 = std.bytes.Bytes.new()
+    live.write_data(mut b2, small_c, .Datastar)
+    assert std.bytes.eq(b2.view_of(), live.encode_data(small_c, .Datastar))
+
+    let pad = std.bytes.Bytes.with_capacity(1200u64)
+    for _ in 0u64..120u64 {
+        pad.push_str("0123456789")
+    }
+    let big_c = Counter { count: 99, label: pad.into_str_lossy() }
+    let b3 = std.bytes.Bytes.new()
+    live.write(mut b3, big_c, .Native, 10u64)
+    assert std.bytes.eq(b3.view_of(), live.encode(big_c, .Native, 10u64))
+    let b4 = std.bytes.Bytes.new()
+    live.write_data(mut b4, big_c, .Datastar)
+    assert std.bytes.eq(b4.view_of(), live.encode_data(big_c, .Datastar))
+}
+
+test "custom Json trailing newline never emits an inner blank-line frame break" {
+    let hostile = RawJson { raw: "{\"a\":1}\n" }
+    let f = live.encode(hostile, .Native, 0u64)
+    assert f == "event: live-patch\ndata: {\"a\":1}\ndata: \n\n"
+    let f_ds = live.encode(hostile, .Datastar, 0u64)
+    assert f_ds == "event: datastar-patch-signals\ndata: signals {\"a\":1}\ndata: signals \n\n"
+}

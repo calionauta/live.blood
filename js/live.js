@@ -34,29 +34,39 @@ export function createSseParser(onEvent) {
     buf += chunk;
     let start = 0;
     let idx;
-    while ((idx = buf.indexOf('\n', start)) !== -1) {
-      let line = buf.slice(start, idx);
-      start = idx + 1;
-      if (line.endsWith('\r')) line = line.slice(0, -1);
-      if (line === '') {
-        if (hasData) onEvent({ event: event || 'message', data, id });
-        event = '';
-        data = '';
-        hasData = false;
-        continue;
+    try {
+      while ((idx = buf.indexOf('\n', start)) !== -1) {
+        let line = buf.slice(start, idx);
+        start = idx + 1;
+        if (line.endsWith('\r')) line = line.slice(0, -1);
+        if (line === '') {
+          if (hasData) {
+            const ev = { event: event || 'message', data, id };
+            event = '';
+            data = '';
+            hasData = false;
+            onEvent(ev);
+          } else {
+            event = '';
+            data = '';
+            hasData = false;
+          }
+          continue;
+        }
+        if (line.startsWith(':')) continue;
+        const c = line.indexOf(':');
+        const field = c === -1 ? line : line.slice(0, c);
+        let value = c === -1 ? '' : line.slice(c + 1);
+        if (value.startsWith(' ')) value = value.slice(1);
+        if (field === 'event') event = value;
+        else if (field === 'data') {
+          data = hasData ? `${data}\n${value}` : value;
+          hasData = true;
+        } else if (field === 'id') id = value;
       }
-      if (line.startsWith(':')) continue;
-      const c = line.indexOf(':');
-      const field = c === -1 ? line : line.slice(0, c);
-      let value = c === -1 ? '' : line.slice(c + 1);
-      if (value.startsWith(' ')) value = value.slice(1);
-      if (field === 'event') event = value;
-      else if (field === 'data') {
-        data = hasData ? `${data}\n${value}` : value;
-        hasData = true;
-      } else if (field === 'id') id = value;
+    } finally {
+      buf = start === buf.length ? '' : buf.slice(start);
     }
-    buf = start === buf.length ? '' : buf.slice(start);
   };
 }
 
@@ -169,10 +179,16 @@ export async function connect({
  * capped at MAX_INTENT_BYTES; a larger one throws RangeError.
  */
 export function wasmBridge(exports, handle, { feedExport = FEED_EXPORT, intentExport = INTENT_EXPORT } = {}) {
-  const feedFn = exports[feedExport];
-  const takeFn = exports[intentExport];
+  const feedFn = exports?.[feedExport];
+  const takeFn = exports?.[intentExport];
   if (typeof feedFn !== 'function' || typeof takeFn !== 'function') {
     throw new TypeError(`live: wasm exports must provide ${feedExport} and ${intentExport}`);
+  }
+  if (!(exports.memory instanceof WebAssembly.Memory)) {
+    throw new TypeError('live: wasm exports must provide memory (WebAssembly.Memory)');
+  }
+  if (typeof exports.blood_alloc !== 'function' || typeof exports.blood_free !== 'function') {
+    throw new TypeError('live: wasm exports must provide blood_alloc and blood_free');
   }
   const enc = new TextEncoder();
   const dec = new TextDecoder();

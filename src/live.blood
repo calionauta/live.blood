@@ -151,10 +151,12 @@ priv fn write_json_large<T: std.Json>(mut buf: std.bytes.Bytes, value: T, need: 
 /// Append one SSE frame carrying a full typed snapshot of `value` into `buf`.
 /// Allocates zero heap bytes when `buf` has room and the JSON fits the stack scratch.
 pub fn write<T: std.Json>(mut buf: std.bytes.Bytes, value: T, codec: Codec = .Native, id: u64 = 0u64) {
-    write_frame_header(mut buf, codec, id)
     let scratch: [u8; 1024] = [0u8; 1024]
     let need: u64 = 0u64
     std.Json.to_json(value, mut scratch, mut need)
+    // 72 bytes covers max `id: <20 digits>\n` + Datastar header + trailing `\n\n`.
+    buf.reserve(need + 72u64)
+    write_frame_header(mut buf, codec, id)
     if need <= STACK_JSON_CAP {
         write_scratch_bytes(mut buf, scratch[0u64..need], frame_cont_prefix(codec))
     } else {
@@ -165,30 +167,22 @@ pub fn write<T: std.Json>(mut buf: std.bytes.Bytes, value: T, codec: Codec = .Na
 
 /// One SSE frame carrying a full typed snapshot of `value` (single heap allocation).
 pub fn encode<T: std.Json>(value: T, codec: Codec = .Native, id: u64 = 0u64) -> str {
-    let scratch: [u8; 1024] = [0u8; 1024]
-    let need: u64 = 0u64
-    std.Json.to_json(value, mut scratch, mut need)
-    // 72 bytes covers max `id: <20 digits>\n` + Datastar header + trailing `\n\n`.
-    let buf = std.bytes.Bytes.with_capacity(need + 72u64)
-    write_frame_header(mut buf, codec, id)
-    if need <= STACK_JSON_CAP {
-        write_scratch_bytes(mut buf, scratch[0u64..need], frame_cont_prefix(codec))
-    } else {
-        write_json_large<T>(mut buf, value, need, frame_cont_prefix(codec))
-    }
-    buf.push_str("\n\n")
+    let buf = std.bytes.Bytes.new()
+    write<T>(mut buf, value, codec, id)
     buf.into_str_lossy()
 }
 
 /// Append only the SSE `data` payload body for `value` into `buf` (for `http.SseFrame`).
 /// Emits bare JSON for `Native` and `signals <JSON>` for `Datastar`.
 pub fn write_data<T: std.Json>(mut buf: std.bytes.Bytes, value: T, codec: Codec = .Native) {
-    if codec == .Datastar {
-        buf.push_str("signals ")
-    }
     let scratch: [u8; 1024] = [0u8; 1024]
     let need: u64 = 0u64
     std.Json.to_json(value, mut scratch, mut need)
+    let prefix_cap: u64 = match codec { .Native => 0u64, .Datastar => 8u64 }
+    buf.reserve(need + prefix_cap)
+    if codec == .Datastar {
+        buf.push_str("signals ")
+    }
     if need <= STACK_JSON_CAP {
         write_scratch_bytes(mut buf, scratch[0u64..need], data_cont_prefix(codec))
     } else {
@@ -199,19 +193,8 @@ pub fn write_data<T: std.Json>(mut buf: std.bytes.Bytes, value: T, codec: Codec 
 /// Encode only the SSE `data` payload body for `value` (single heap allocation).
 /// Emits bare JSON for `Native` and `signals <JSON>` for `Datastar`.
 pub fn encode_data<T: std.Json>(value: T, codec: Codec = .Native) -> str {
-    let scratch: [u8; 1024] = [0u8; 1024]
-    let need: u64 = 0u64
-    std.Json.to_json(value, mut scratch, mut need)
-    let prefix_cap: u64 = match codec { .Native => 0u64, .Datastar => 8u64 }
-    let buf = std.bytes.Bytes.with_capacity(need + prefix_cap)
-    if codec == .Datastar {
-        buf.push_str("signals ")
-    }
-    if need <= STACK_JSON_CAP {
-        write_scratch_bytes(mut buf, scratch[0u64..need], data_cont_prefix(codec))
-    } else {
-        write_json_large<T>(mut buf, value, need, data_cont_prefix(codec))
-    }
+    let buf = std.bytes.Bytes.new()
+    write_data<T>(mut buf, value, codec)
     buf.into_str_lossy()
 }
 
@@ -267,8 +250,12 @@ priv fn decode_datastar<T: std.Json>(data: [u8]) -> T fails { Error } {
             sig_count = sig_count + 1u64
         } else if std.bytes.starts_with(line, b"onlyIfMissing") {
             // Merge-only semantics are not applied on the client; refuse to lie.
-            let rest = std.bytes.trim_ascii(line[13u64..line.len()])
-            if !std.bytes.eq(rest, b"false") { fail Error.UnsupportedDirective }
+            if line.len() == 13u64 { fail Error.UnsupportedDirective }
+            let sep = line[13u64]
+            if sep == 32u8 || sep == 9u8 {
+                let rest = std.bytes.trim_ascii(line[14u64..line.len()])
+                if !std.bytes.eq(rest, b"false") { fail Error.UnsupportedDirective }
+            }
         }
     }
     if sig_count == 0u64 { fail Error.MissingPayload }

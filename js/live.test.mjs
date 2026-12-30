@@ -442,4 +442,32 @@ test('SSE parser: empty data line and chunk-split CRLF multiline payload', () =>
   ]);
 });
 
+test('wasmBridge: validates memory, blood_alloc, and blood_free up front', () => {
+  const base = {
+    memory: new WebAssembly.Memory({ initial: 1 }),
+    blood_alloc() { return 0; },
+    blood_free() {},
+    live_feed() { return 1; },
+    live_take_intent() { return 0; },
+  };
+  assert.throws(() => wasmBridge({ ...base, memory: undefined }, 1n), TypeError);
+  assert.throws(() => wasmBridge({ ...base, blood_alloc: undefined }, 1n), TypeError);
+  assert.throws(() => wasmBridge({ ...base, blood_free: undefined }, 1n), TypeError);
+});
+
+test('SSE parser: resets state before onEvent throws so subsequent events parse cleanly', () => {
+  const got = [];
+  let failFirst = true;
+  const feed = createSseParser((ev) => {
+    if (failFirst) {
+      failFirst = false;
+      throw new Error('boom');
+    }
+    got.push(ev);
+  });
+  assert.throws(() => feed('event: stale\ndata: first\n\n'), /boom/);
+  feed('data: second\n\n');
+  assert.deepEqual(got, [{ event: 'message', data: 'second', id: '' }]);
+});
+
 

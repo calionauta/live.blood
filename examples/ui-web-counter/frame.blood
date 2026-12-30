@@ -142,13 +142,7 @@ pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 
 pub fn live_feed(handle: u64, name: [u8], data: [u8]) -> u32 {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
     defer { std.hot.box_put<State>(handle, move s) }
-    let r: Result<Snapshot, live.Error> = try {
-        let v = live.decode_auto<Snapshot>(name, data)?
-        .Ok(v)
-    } catch {
-        e => .Err(e)
-    }
-    match r {
+    match try live.decode_auto<Snapshot>(name, data) {
         .Ok(snap) => {
             s.model.count = snap.count
             s.model.label = snap.label
