@@ -282,3 +282,64 @@ test('connect: retry delays are clamped to maxRetryMs from the first retry', asy
   assert.ok(delays.length >= 2, `expected >=2 retries, got ${delays.length}`);
   assert.ok(delays.every((d) => d >= 0 && d <= 40), `all reported delays <= maxRetryMs: ${delays}`);
 });
+
+test('wasmBridge: Blood 0.0.27+ trap retires instance and skips blood_free in finally', () => {
+  for (const mode of ['feed', 'takeIntent']) {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    let instanceRetired = false;
+    let allocCallsAfterTrap = 0;
+    let freeCallsAfterTrap = 0;
+    const origTrap = new WebAssembly.RuntimeError(`${mode} trap`);
+    let next = 1024;
+    const exports = {
+      memory,
+      blood_alloc(n) {
+        if (instanceRetired) {
+          allocCallsAfterTrap += 1;
+          throw new WebAssembly.RuntimeError('retired alloc');
+        }
+        const p = next;
+        next += (n + 15) & ~15;
+        return p;
+      },
+      blood_free() {
+        if (instanceRetired) {
+          freeCallsAfterTrap += 1;
+          throw new WebAssembly.RuntimeError('retired free');
+        }
+      },
+      live_feed() {
+        if (mode === 'feed') {
+          instanceRetired = true;
+          throw origTrap;
+        }
+        return 1;
+      },
+      live_take_intent() {
+        if (mode === 'takeIntent') {
+          instanceRetired = true;
+          throw origTrap;
+        }
+        return 0;
+      },
+    };
+    const bridge = wasmBridge(exports, 1n);
+    assert.equal(bridge.isRetired(), false);
+    assert.throws(() => {
+      try {
+        if (mode === 'feed') bridge.feed('live-patch', '{"n":1}');
+        else bridge.takeIntent();
+      } finally {
+        bridge.close();
+      }
+    }, (err) => err === origTrap);
+    assert.equal(bridge.isRetired(), true, `${mode}: bridge marked retired`);
+    assert.equal(freeCallsAfterTrap, 0, `${mode}: close() must not call blood_free after trap`);
+    assert.throws(() => bridge.feed('live-patch', '{"n":2}'), /retired after trap/);
+    assert.throws(() => bridge.takeIntent(), /retired after trap/);
+    assert.equal(allocCallsAfterTrap, 0, `${mode}: retired bridge must not re-enter blood_alloc`);
+    bridge.close();
+    assert.equal(freeCallsAfterTrap, 0, `${mode}: repeated close() stays safe`);
+  }
+});
+

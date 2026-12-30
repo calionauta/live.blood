@@ -169,17 +169,39 @@ export function wasmBridge(exports, handle, { feedExport = FEED_EXPORT, intentEx
   const enc = new TextEncoder();
   const dec = new TextDecoder();
   let inPtr = 0, inCap = 0, outPtr = 0, outCap = 0;
+  let retired = false;
+  const retireIfTrap = (err) => {
+    if (err instanceof WebAssembly.RuntimeError) {
+      retired = true;
+      inPtr = outPtr = inCap = outCap = 0;
+    }
+    throw err;
+  };
+  const assertAlive = () => {
+    if (retired) throw new Error('live: wasm instance retired after trap; recreate instance and bridge');
+  };
+  const callWasm = (fn, ...args) => {
+    try {
+      return fn(...args);
+    } catch (err) {
+      retireIfTrap(err);
+    }
+  };
   // Allocate before freeing: a failed alloc leaves the caller's pointer valid.
   const grow = (ptr, cap, need) => {
     if (ptr && cap >= need) return { ptr, cap };
     const next = Math.max(256, need);
-    const p = exports.blood_alloc(next, 16) >>> 0;
+    const p = callWasm(exports.blood_alloc, next, 16) >>> 0;
     if (!p) throw new Error(`live: wasm alloc failed (${next} bytes)`);
-    if (ptr) exports.blood_free(ptr, cap);
+    if (ptr) callWasm(exports.blood_free, ptr, cap);
     return { ptr: p, cap: next };
   };
   return {
+    isRetired() {
+      return retired;
+    },
     feed(name, data) {
+      assertAlive();
       const n = enc.encode(name);
       const d = enc.encode(data);
       const total = Math.max(1, n.length + d.length);
@@ -187,13 +209,14 @@ export function wasmBridge(exports, handle, { feedExport = FEED_EXPORT, intentEx
       const view = new Uint8Array(exports.memory.buffer, inPtr, total);
       view.set(n, 0);
       view.set(d, n.length);
-      return feedFn(handle, inPtr, n.length, inPtr + n.length, d.length) | 0;
+      return callWasm(feedFn, handle, inPtr, n.length, inPtr + n.length, d.length) | 0;
     },
     takeIntent(maxBytes = 4096) {
+      assertAlive();
       let need = Math.max(1, Math.min(maxBytes, MAX_INTENT_BYTES));
       for (;;) {
         ({ ptr: outPtr, cap: outCap } = grow(outPtr, outCap, need));
-        const n = takeFn(handle, outPtr, outCap) >>> 0;
+        const n = callWasm(takeFn, handle, outPtr, outCap) >>> 0;
         if (n === 0) return '';
         if (n === INTENT_TOO_SMALL) {
           if (need >= MAX_INTENT_BYTES) throw new RangeError(`live: intent exceeds ${MAX_INTENT_BYTES} bytes`);
@@ -205,8 +228,12 @@ export function wasmBridge(exports, handle, { feedExport = FEED_EXPORT, intentEx
       }
     },
     close() {
-      if (inPtr) exports.blood_free(inPtr, inCap);
-      if (outPtr) exports.blood_free(outPtr, outCap);
+      if (retired) {
+        inPtr = outPtr = inCap = outCap = 0;
+        return;
+      }
+      if (inPtr) callWasm(exports.blood_free, inPtr, inCap);
+      if (outPtr) callWasm(exports.blood_free, outPtr, outCap);
       inPtr = outPtr = inCap = outCap = 0;
     },
   };
