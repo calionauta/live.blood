@@ -142,11 +142,8 @@ pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 
 pub fn live_feed(handle: u64, name: [u8], data: [u8]) -> u32 {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
     defer { std.hot.box_put<State>(handle, move s) }
-    let n = std.text.from_utf8_lossy(name)
-    let d = std.text.from_utf8_lossy(data)
     let r: Result<Snapshot, live.Error> = try {
-        let codec = if n == "datastar-patch-signals" { live.Codec.Datastar } else { live.Codec.Native }
-        let v = live.decode<Snapshot>(n, d, codec)?
+        let v = live.decode_auto<Snapshot>(name, data)?
         .Ok(v)
     } catch {
         e => .Err(e)
@@ -167,12 +164,6 @@ pub fn live_feed(handle: u64, name: [u8], data: [u8]) -> u32 {
 pub fn live_take_intent(handle: u64, mut out: [u8]) -> u32 {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
     defer { std.hot.box_put<State>(handle, move s) }
-    if s.model.outbox == "" { return 0u32 }
-    let bytes: [u8] = s.model.outbox
-    let n = bytes.len()
-    if n > out.len() { return 4294967295u32 }
-    for i in 0u64..n { out[i] = bytes[i] }
-    s.model.outbox = ""
-    n.to_u32()
+    live.drain_intent<Intent>(mut s.model.pending_intent, mut out)
 }
 

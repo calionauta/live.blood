@@ -27,7 +27,8 @@ class CallbackError extends Error {
 export function createSseParser(onEvent) {
   let buf = '';
   let event = '';
-  let data = [];
+  let data = '';
+  let hasData = false;
   let id = '';
   return (chunk) => {
     buf += chunk;
@@ -38,9 +39,10 @@ export function createSseParser(onEvent) {
       start = idx + 1;
       if (line.endsWith('\r')) line = line.slice(0, -1);
       if (line === '') {
-        if (data.length) onEvent({ event: event || 'message', data: data.join('\n'), id });
+        if (hasData) onEvent({ event: event || 'message', data, id });
         event = '';
-        data = [];
+        data = '';
+        hasData = false;
         continue;
       }
       if (line.startsWith(':')) continue;
@@ -49,10 +51,12 @@ export function createSseParser(onEvent) {
       let value = c === -1 ? '' : line.slice(c + 1);
       if (value.startsWith(' ')) value = value.slice(1);
       if (field === 'event') event = value;
-      else if (field === 'data') data.push(value);
-      else if (field === 'id') id = value;
+      else if (field === 'data') {
+        data = hasData ? `${data}\n${value}` : value;
+        hasData = true;
+      } else if (field === 'id') id = value;
     }
-    buf = buf.slice(start);
+    buf = start === buf.length ? '' : buf.slice(start);
   };
 }
 
@@ -108,7 +112,11 @@ export async function connect({
           headers: { accept: 'text/event-stream', ...headers },
           signal: ctl.signal,
         });
-        if (!res.ok || !res.body) throw new Error(`live: SSE HTTP ${res.status}`);
+        if (!res.ok) {
+          try { await res.body?.cancel(); } catch { /* already closed */ }
+          throw new Error(`live: SSE HTTP ${res.status}`);
+        }
+        if (!res.body) throw new Error(`live: SSE HTTP ${res.status}`);
         const ct = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
         if (ct !== 'text/event-stream') {
           const err = new Error(`live: expected text/event-stream, got '${ct || 'none'}'`);
@@ -169,11 +177,14 @@ export function wasmBridge(exports, handle, { feedExport = FEED_EXPORT, intentEx
   const enc = new TextEncoder();
   const dec = new TextDecoder();
   let inPtr = 0, inCap = 0, outPtr = 0, outCap = 0;
+  let inBuf = null;
+  let inView = null;
   let retired = false;
   const retireIfTrap = (err) => {
     if (err instanceof WebAssembly.RuntimeError) {
       retired = true;
       inPtr = outPtr = inCap = outCap = 0;
+      inBuf = inView = null;
     }
     throw err;
   };
@@ -202,14 +213,16 @@ export function wasmBridge(exports, handle, { feedExport = FEED_EXPORT, intentEx
     },
     feed(name, data) {
       assertAlive();
-      const n = enc.encode(name);
-      const d = enc.encode(data);
-      const total = Math.max(1, n.length + d.length);
-      ({ ptr: inPtr, cap: inCap } = grow(inPtr, inCap, total));
-      const view = new Uint8Array(exports.memory.buffer, inPtr, total);
-      view.set(n, 0);
-      view.set(d, n.length);
-      return callWasm(feedFn, handle, inPtr, n.length, inPtr + n.length, d.length) | 0;
+      const maxBytes = Math.max(1, (name.length + data.length) * 3);
+      ({ ptr: inPtr, cap: inCap } = grow(inPtr, inCap, maxBytes));
+      const buf = exports.memory.buffer;
+      if (!inView || inBuf !== buf || inView.byteOffset !== inPtr || inView.byteLength !== inCap) {
+        inBuf = buf;
+        inView = new Uint8Array(buf, inPtr, inCap);
+      }
+      const { written: nLen } = enc.encodeInto(name, inView);
+      const { written: dLen } = enc.encodeInto(data, inView.subarray(nLen));
+      return callWasm(feedFn, handle, inPtr, nLen, inPtr + nLen, dLen) | 0;
     },
     takeIntent(maxBytes = 4096) {
       assertAlive();
@@ -230,11 +243,13 @@ export function wasmBridge(exports, handle, { feedExport = FEED_EXPORT, intentEx
     close() {
       if (retired) {
         inPtr = outPtr = inCap = outCap = 0;
+        inBuf = inView = null;
         return;
       }
       if (inPtr) callWasm(exports.blood_free, inPtr, inCap);
       if (outPtr) callWasm(exports.blood_free, outPtr, outCap);
       inPtr = outPtr = inCap = outCap = 0;
+      inBuf = inView = null;
     },
   };
 }
@@ -251,6 +266,7 @@ async function sendIntent(url, json, { fetchImpl = fetch, signal, headers = {} }
 /** POSTs one intent JSON body. Returns true on 2xx. */
 export async function postIntent(url, json, opts = {}) {
   const res = await sendIntent(url, json, opts);
+  try { await res.body?.cancel(); } catch { /* already closed */ }
   return res.ok;
 }
 
@@ -264,6 +280,7 @@ export async function drainIntent(bridge, url, opts = {}) {
   const json = bridge.takeIntent(opts.maxBytes);
   if (!json) return '';
   const res = await sendIntent(url, json, opts);
+  try { await res.body?.cancel(); } catch { /* already closed */ }
   if (!res.ok) {
     const err = new Error(`live: intent POST failed with HTTP ${res.status}`);
     err.status = res.status;

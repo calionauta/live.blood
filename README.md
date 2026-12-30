@@ -4,9 +4,9 @@ Typed live state for Blood apps over SSE.
 
 Your Blood server owns one `@derive(std.Json)` struct and publishes it as SSE
 snapshots; a Blood client (a zero-import `ui.web` Wasm app, or anything else
-that can feed bytes) decodes each event straight back into that same struct and
-draws it with whatever UI it already uses. Local interactions leave the client
-as **intents** (a JSON body POSTed back to the server).
+that can feed bytes) decodes each event straight from `[u8]` back into that same
+struct and draws it with whatever UI it already uses. Local interactions leave
+the client as **intents** (a JSON body POSTed back to the server).
 
 This is a transport + codec, not a UI framework: no reactivity graph, no
 attributes, no routing, no state container. The app's own `Model` stays the
@@ -19,11 +19,11 @@ single state.
 ## Install
 
 ```blood
-Dep { name: "live", source: .Git { url: "https://github.com/calionauta/live.blood.git", tag: "v0.1.3" } }
+Dep { name: "live", source: .Git { url: "https://github.com/calionauta/live.blood.git", tag: "v0.1.5" } }
 ```
 
 ```sh
-blood pkg add github:calionauta/live.blood@v0.1.3 --name live
+blood pkg add github:calionauta/live.blood@v0.1.5 --name live
 ```
 
 Copy `js/live.js` into the web host that instantiates the `ui.web` Wasm module
@@ -38,19 +38,34 @@ One event carries **one full snapshot** of the struct.
 | `live.Codec.Native` | `live-patch` | bare JSON |
 | `live.Codec.Datastar` | `datastar-patch-signals` | `signals <JSON>` |
 
-`live.encode<T>(value, codec, id)` writes one SSE frame;
-`live.decode<T>(name, data, codec)` decodes one received event into `T` and
-fails fast with `live.Error`:
+Encoding (`codec: Codec = .Native`, `id: u64 = 0u64` have defaults):
+
+- `live.write<T>(mut buf, value, codec, id)` — appends one full SSE frame directly into a caller-owned `std.bytes.Bytes` buffer (zero heap allocations when `buf` has capacity and the JSON fits the 1024-byte stack scratch).
+- `live.encode<T>(value, codec, id) -> str` — returns one full SSE frame in a single heap allocation (sizes `Bytes` from the 1024-byte stack scratch first).
+- `live.write_data<T>(mut buf, value, codec)` / `live.encode_data<T>(value, codec) -> str` — writes/encodes only the SSE `data` payload body (`<JSON>` for `Native`, `signals <JSON>` for `Datastar`) for APIs like `http.SseFrame`.
+
+Decoding and codec lookup (zero-copy `[u8]` slices; `str` coerces directly):
+
+- `live.decode<T>(name, data, codec = .Native) -> T fails { Error }`
+- `live.decode_auto<T>(name, data) -> T fails { Error }` — detects the codec from `name` and decodes in one pass (zero intermediate heap allocations on single-line payloads).
+- `live.Codec.from_event_name(name: [u8]) -> Option<Codec>` — exact event-name lookup without allocating.
+- `live.Codec.from_str(s: [u8]) -> Option<Codec>` — ASCII case-insensitive, whitespace-trimmed parser for `"native"` / `"datastar"`.
+
+Custom `std.Json` implementations that emit raw `\n`, `\r\n`, or `\r` are safely
+split across SSE `data:` lines so they cannot inject frame breaks.
+
+On malformed input, decoding fails fast with `live.Error`:
 
 - `WrongEvent` (`WRONG_EVENT`) — the event name does not match the codec
 - `MissingPayload` (`MISSING_SIGNALS`) — Datastar event with no `signals ` data line
 - `UnsupportedDirective` (`UNSUPPORTED_DIRECTIVE`) — `onlyIfMissing` other than `false` (merge-only semantics are not applied client-side, so it is refused instead of silently ignored)
 - `InvalidJson` (`INVALID_JSON`) — payload does not decode into `T` (including two separate JSON documents jammed into one event)
 
-`live.Error.code(e)` returns the stable string form. The Datastar codec joins
-multi-line JSON payloads with `\n` and ignores unknown data lines. There is no
-merge-patch application: the server sends the whole struct; a Datastar HTML page
-consuming the same endpoint still merges it correctly.
+`live.Error.code(e)` returns the stable string form. The Datastar codec strips
+CRLF line endings via `std.bytes.next_line`, joins multi-line JSON payloads with
+`\n`, and ignores unknown data lines. There is no merge-patch application: the
+server sends the whole struct; a Datastar HTML page consuming the same endpoint
+still merges it correctly.
 
 ## Wasm contract (`ui.web`)
 
@@ -61,17 +76,35 @@ app wrapper (see `examples/ui-web-counter/frame.blood`):
 ```blood
 // name/data are the SSE event name and joined data payload (UTF-8 slices)
 @export("live_feed")
-pub fn live_feed(handle: u64, name: [u8], data: [u8]) -> u32   // 1 = applied, 0 = rejected
+pub fn live_feed(handle: u64, name: [u8], data: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    match try live.decode_auto<Snapshot>(name, data) {
+        .Ok(snap) => { /* apply snap and request rebuild */ 1u32 }
+        .Err(_) => 0u32
+    }
+}
 
-// drains the app's queued intent JSON into `out`.
-// returns bytes written; 0 = no intent; 0xFFFFFFFF = buffer too small
+// drains the app's queued intent JSON straight into `out`.
+// returns bytes written; 0 = no intent; live.INTENT_TOO_SMALL (0xFFFFFFFF) = buffer too small
 @export("live_take_intent")
-pub fn live_take_intent(handle: u64, mut out: [u8]) -> u32
+pub fn live_take_intent(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    live.drain_intent<Intent>(mut s.model.pending_intent, mut out)
+}
 ```
 
-Host side (`wasmBridge` reuses two scratch buffers — no allocation per event —
-and grows the intent buffer when the app answers `0xFFFFFFFF`, up to a hard cap
-of `MAX_INTENT_BYTES = 1 MiB`):
+`live.drain_intent<T>(mut pending: Option<T>, mut out: [u8]) -> u32` encodes a
+typed `@derive(std.Json)` intent straight into Wasm linear memory with zero heap
+allocations and leaves `pending` intact if `out` is too small. For raw `str`
+outboxes, `live.drain_intent_str(mut outbox: str, mut out: [u8]) -> u32` uses
+bulk slice copy (`std.slice.copy_bytes`) with the same contract.
+
+Host side (`wasmBridge` uses `TextEncoder.encodeInto` into a cached view of Wasm
+linear memory — zero per-event host allocations after warmup, automatically
+refreshing across `memory.grow()` — and grows the intent buffer when the app
+answers `0xFFFFFFFF`, up to `MAX_INTENT_BYTES = 1 MiB`):
 
 ```js
 import { connect, wasmBridge, drainIntent } from './js/live.js'
@@ -89,7 +122,9 @@ await drainIntent(bridge, '/intent') // throws if the POST is non-2xx (err.statu
 
 `drainIntent` returns the intent JSON on 2xx, `''` when nothing was queued, and
 throws on a non-2xx POST (the Wasm outbox was already drained, so `err.intent`
-carries the JSON for a retry).
+carries the JSON for a retry). `postIntent`, `drainIntent`, and non-2xx/non-SSE
+paths in `connect` cancel response bodies immediately so keep-alive sockets
+recycle cleanly.
 
 `connect()` fails fast (rejects) when the response is not `text/event-stream`
 (misconfigured endpoint, 200 HTML login page) or when `onEvent` throws — a
@@ -108,57 +143,72 @@ s.surface.win.pending = s.surface.win.pending.join(
     ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
 ```
 
+## Benchmarks (Blood 0.0.28, `-O3`, `--samples 30`)
+
+Measured on Linux x86\_64 with `blood bench --samples 30` comparing `v0.1.4` (`04879e5`) and `v0.1.5`:
+
+| Benchmark | `v0.1.4` median | `v0.1.5` median | Speedup |
+|---|---:|---:|---:|
+| `bench_encode_native` (`encode`) | 367.1 ns | 222.8 ns | 1.65× |
+| `bench_encode_datastar` (`encode`) | 359.3 ns | 214.3 ns | 1.68× |
+| `bench_decode_native` (`decode`) | 167.9 ns | 144.7 ns | 1.16× |
+| `bench_decode_datastar` (`decode`) | 321.8 ns | 166.4 ns | 1.93× |
+| `bench_write_native_reuse` (`write` into reused `Bytes`) | — | 171.5 ns | 2.14× vs `v0.1.4` `encode` |
+| `bench_write_datastar_reuse` (`write` into reused `Bytes`) | — | 170.9 ns | 2.10× vs `v0.1.4` `encode` |
+| `bench_encode_data_datastar` (`encode_data`) | — | 184.3 ns | — |
+| `bench_decode_auto_datastar_bytes` (`decode_auto` on `[u8]`) | — | 171.6 ns | 1.88× vs `v0.1.4` `decode` |
+| `bench_drain_intent_typed` (`drain_intent` into `[u8; 128]`) | — | 35.2 ns | — |
+| `bench_encode_large_datastar` (529 B DTO) | — | 544.8 ns | — |
+| `bench_write_large_reuse` (529 B DTO, reused `Bytes`) | — | 517.9 ns | — |
+
+All 11 benchmarks report `1.0 MiB` peak RSS.
+
 ## Layout
 
 ```
-src/live.blood        Codec, Error (+ .code()), encode<T>, decode<T>
-src/live_tests.blood  exact frame text, round-trips, failure codes
-js/live.js            SSE parser/reconnect, wasmBridge, intent POST
+src/live.blood        Codec, Error (+ .code()), write/encode/write_data/encode_data, decode/decode_auto, drain_intent/drain_intent_str, INTENT_TOO_SMALL
+src/live_tests.blood  exact frame text, defaults, streaming, >1024 B payloads, newline escaping, CRLF/multiline/[u8] decode, typed intent draining
+bench/src/bench.blood micro-benchmarks for snapshot encoding, decoding, and intent draining
+js/live.js            SSE parser/reconnect, encodeInto wasmBridge, intent POST
 examples/ui-web-counter/  spike: SerumUI + ui.web + live, headless Node test
 ```
 
 ## Use with Datastar HTML pages
 
 A Blood server can feed an HTML Datastar page and a Blood client from the same
-route: send `live.encode(snapshot, live.Codec.Datastar, id)` as the SSE body and
-serve `datastar.js` (from `datastar.blood`'s embedded bundle). The frame is
-byte-compatible with `datastar.blood`'s `datastar.patch_signals` — verified by a
-cross-workspace test where `live.decode` consumes the event produced by
-`datastar.patch_signals_event` and the `live.encode` frame carries the same
-event/data the SDK writer sends.
+route: send `live.encode(snapshot, live.Codec.Datastar, id)` (or `live.write`
+into a `std.bytes.Bytes` response buffer, or `live.encode_data` for
+`http.SseFrame`) and serve `datastar.js` (from `datastar.blood`'s embedded
+bundle). The frame is byte-compatible with `datastar.blood`'s
+`datastar.patch_signals` — verified by a cross-workspace test where
+`live.decode` consumes the event produced by `datastar.patch_signals_event` and
+the `live.encode` frame carries the same event/data the SDK writer sends.
 
 ```blood
-let frame = live.encode(snapshot, live.Codec.Datastar, seq)
-// http: write `frame` as one text/event-stream chunk
+live.write(mut response_buf, snapshot, .Datastar, seq)
+// http: flush `response_buf` as one text/event-stream chunk
 ```
 
 Native (non-Wasm) Blood clients need no JS: read the SSE stream with
-`pkg/http` and call `live.decode<T>(event_name, data, live.Codec.Native)` per
-event; `live.encode<T>` is all the server side needs.
+`pkg/http` and call `live.decode<T>(event_name, data)` per event;
+`live.write<T>` / `live.encode<T>` is all the server side needs.
 
-## Status (v0.1.4, 2026-12-30)
+## Status (v0.1.5, 2026-12-30)
 
 Core codec and JS host target Blood `0.0.28`:
 
-- **Blood `0.0.27+` Wasm trap retirement:** `wasmBridge` tracks retirement on
-  `WebAssembly.RuntimeError` traps (`bridge.isRetired()`), skips `blood_free`
-  in `close()` after a trap (so `finally { bridge.close(); }` never masks the
-  original trap), and fails fast on subsequent `feed()` / `takeIntent()` calls
-  until the caller recreates the Wasm instance and bridge.
-- `examples/ui-web-counter/build.sh` targets `BLOOD_SRC` `v0.0.28`, supports
-  optional `WASM_STACK_SIZE` (`--wasm-stack-size`), and benefits from Linux
-  in-process `libLLVM` wasm builds.
-- The spike was previously verified headlessly in Node against a real Blood
-  v0.0.25 Wasm build (zero-import Wasm module, 893,539 bytes unoptimized; SSE
-  snapshot → `live_feed` → redraw; intent round-trip; reconnect; 2000-patch
-  memory stability).
-- Datastar codec stays byte-compatible with `datastar.blood`'s `patch_signals`.
-- 4 Blood tests, 11 JS tests (`node --test js/live.test.mjs`), 1 headless Wasm
-  test (requires local Blood + SerumUI checkouts).
+- Zero-copy `[u8]` `decode` / `decode_auto` using `std.bytes.next_line` (fixes CRLF directive handling on `onlyIfMissing false\r\n`) and single-line fast-path `std.json.decode_bytes<T>`.
+- Direct `std.bytes.Bytes` writers (`write`, `write_data`), single-allocation `encode` / `encode_data` with a 1024-byte stack scratch and raw-newline SSE framing guard, and defaulted `codec` / `id` arguments.
+- `live.INTENT_TOO_SMALL`, `live.drain_intent<T>` (zero-alloc direct-to-Wasm-linear-memory intent encoding), and `live.drain_intent_str` (bulk `std.slice.copy_bytes`).
+- `js/live.js`: `TextEncoder.encodeInto` into a cached, `memory.grow()`-safe linear-memory view; string-accumulator `createSseParser`; response body cancellation on `postIntent`, `drainIntent`, and non-2xx/non-SSE `connect` responses.
+- **Blood `0.0.27+` Wasm trap retirement:** `wasmBridge` tracks retirement on `WebAssembly.RuntimeError` traps (`bridge.isRetired()`), skips `blood_free` in `close()` after a trap (so `finally { bridge.close(); }` never masks the original trap), and fails fast on subsequent `feed()` / `takeIntent()` calls until the caller recreates the Wasm instance and bridge.
+- Verified with a standalone Blood `0.0.28` zero-import `wasm32-unknown-unknown` `--opt 2` cdylib (96,556 bytes, 0 imports) driven from Node 22 via `js/live.js`: HTTP SSE CRLF + `onlyIfMissing false` + multi-byte UTF-8 (`"ação 🚀 café"`), non-`Copy` typed `drain_intent` `INTENT_TOO_SMALL` retry, 2,000-patch linear-memory stability (`1,179,648` bytes unchanged), and real Wasm trap retirement.
+- `examples/ui-web-counter/` updated to `live.decode_auto` and typed `live.drain_intent<Intent>` (keeping exact `{"inc":1}` wire JSON). The full SerumUI spike was previously verified headlessly in Node against a Blood v0.0.25 Wasm build (893,539 bytes unoptimized).
+- 11 Blood tests, 15 JS tests (`node --test js/live.test.mjs`), `blood lint` clean (0 findings), `bandage --fail-on warn` & `bandage complexity` clean (0 findings, 0.0% duplicated).
 
 Not verified yet: a real browser canvas render, a Blood `pkg/http` SSE server
 (example uses a Node server), and re-running the external SerumUI Wasm spike
-against a `v0.0.28` checkout.
+against a `v0.0.28` + `SERUMUI_SRC` checkout.
 
 ## Relationship to `datastar.blood`
 

@@ -1,10 +1,20 @@
 /// Typed live state for Blood apps, carried as full snapshots over SSE.
 ///
 /// The app owns its `Model`. The server publishes one full snapshot per event
-/// (`encode`), the client decodes it into the same `@derive(std.Json)` type
-/// (`decode`) and the app decides how to apply it. Transport (SSE reader,
-/// reconnect, POST intents) lives in `js/live.js`; this package is pure.
+/// (`write` / `encode` / `write_data` / `encode_data`), the client decodes it
+/// straight from `[u8]` into the same `@derive(std.Json)` type (`decode` /
+/// `decode_auto`), and Wasm apps drain typed intents directly into linear
+/// memory (`drain_intent`). Transport (SSE reader, reconnect, POST intents)
+/// lives in `js/live.js`; this package is pure (`deps: []`, `caps: []`).
 namespace live
+
+/// Sentinel returned by `live_take_intent` when `out` cannot hold the queued intent.
+/// Matches `INTENT_TOO_SMALL` in `js/live.js`.
+pub const INTENT_TOO_SMALL: u32 = 4294967295u32
+
+// Covers compact structs (~120 B) and typical dashboard DTOs (~500 B) in one
+// `std.Json.to_json` pass before falling back to direct buffer sizing.
+priv const STACK_JSON_CAP: u64 = 1024u64
 
 /// Wire codec. `Native` uses this package's own event name; `Datastar` speaks
 /// `datastar-patch-signals`, so an HTML Datastar page can share the endpoint.
@@ -31,57 +41,290 @@ pub fn Codec.event_name(c: Codec) -> str {
     }
 }
 
-/// One SSE frame carrying a full typed snapshot of `value`.
-pub fn encode<T: std.Json>(value: T, codec: Codec, id: u64) -> str {
-    let json = std.json.encode<T>(value)
-    let b = std.text.Builder.new()
-    if id > 0u64 { b.push_str("id: ${id}\n") }
-    b.push_str("event: ${codec.event_name()}\n")
+/// Match an SSE event name slice to its codec without allocating.
+pub fn Codec.from_event_name(name: [u8]) -> Option<Codec> {
+    if std.bytes.eq(name, b"live-patch") {
+        .Some(.Native)
+    } else if std.bytes.eq(name, b"datastar-patch-signals") {
+        .Some(.Datastar)
+    } else {
+        .None
+    }
+}
+
+/// Parse a codec name (`"native"` or `"datastar"`, ASCII case-insensitive,
+/// ignoring surrounding ASCII whitespace) without allocating.
+pub fn Codec.from_str(s: [u8]) -> Option<Codec> {
+    let t = std.bytes.trim_ascii(s)
+    if std.bytes.eq_ignore_ascii_case(t, 0u64, t.len(), "native") {
+        .Some(.Native)
+    } else if std.bytes.eq_ignore_ascii_case(t, 0u64, t.len(), "datastar") {
+        .Some(.Datastar)
+    } else {
+        .None
+    }
+}
+
+priv fn write_frame_header(mut buf: std.bytes.Bytes, codec: Codec, id: u64) {
+    if id > 0u64 {
+        buf.push_str("id: ")
+        buf.push_u64(id)
+        buf.push_byte(10u8)
+    }
+    let header = match codec {
+        .Native => "event: live-patch\ndata: "
+        .Datastar => "event: datastar-patch-signals\ndata: signals "
+    }
+    buf.push_str(header)
+}
+
+priv fn frame_cont_prefix(codec: Codec) -> str {
     match codec {
-        .Native => {
-            b.push_str("data: ")
-            b.push_str(json)
-            b.push_byte('\n')
+        .Native => "\ndata: "
+        .Datastar => "\ndata: signals "
+    }
+}
+
+priv fn data_cont_prefix(codec: Codec) -> str {
+    match codec {
+        .Native => "\n"
+        .Datastar => "\nsignals "
+    }
+}
+
+@cold
+priv fn write_json_lines(mut buf: std.bytes.Bytes, json: [u8], cont_prefix: str) {
+    let n = json.len()
+    let at: u64 = 0u64
+    while at < n {
+        let hit = std.bytes.find_byte2(json, at, n, 10u8, 13u8)
+        if hit > at {
+            buf.push_bytes(json[at..hit])
         }
-        .Datastar => {
-            b.push_str("data: signals ")
-            b.push_str(json)
-            b.push_byte('\n')
+        if hit == n {
+            return
+        }
+        buf.push_str(cont_prefix)
+        if json[hit] == 13u8 && hit + 1u64 < n && json[hit + 1u64] == 10u64 {
+            at = hit + 2u64
+        } else {
+            at = hit + 1u64
         }
     }
-    b.push_byte('\n')
-    b.finish()
+}
+
+priv fn write_scratch_bytes(mut buf: std.bytes.Bytes, json: [u8], cont_prefix: str) {
+    let n = json.len()
+    if std.bytes.find_byte2(json, 0u64, n, 10u8, 13u8) < n {
+        write_json_lines(mut buf, json, cont_prefix)
+    } else {
+        buf.push_bytes(json)
+    }
+}
+
+@cold
+priv fn write_json_large<T: std.Json>(mut buf: std.bytes.Bytes, value: T, need: u64, cont_prefix: str) {
+    let start = buf.len()
+    buf.resize(start + need, 0u8)
+    let at: u64 = 0u64
+    {
+        let dst = buf.slice_mut(start, start + need)
+        std.Json.to_json(value, mut dst, mut at)
+    }
+    let written = if at < need { at } else { need }
+    buf.truncate(start + written)
+    let has_nl: bool = {
+        let v = buf.view_range(start, start + written)
+        std.bytes.find_byte2(v, 0u64, written, 10u8, 13u8) < written
+    }
+    if has_nl {
+        let tmp = std.bytes.Bytes.with_capacity(written)
+        {
+            let v = buf.view_range(start, start + written)
+            tmp.push_bytes(v)
+        }
+        buf.truncate(start)
+        write_json_lines(mut buf, tmp.view_of(), cont_prefix)
+    }
+}
+
+/// Append one SSE frame carrying a full typed snapshot of `value` into `buf`.
+/// Allocates zero heap bytes when `buf` has room and the JSON fits the stack scratch.
+pub fn write<T: std.Json>(mut buf: std.bytes.Bytes, value: T, codec: Codec = .Native, id: u64 = 0u64) {
+    write_frame_header(mut buf, codec, id)
+    let scratch: [u8; 1024] = [0u8; 1024]
+    let need: u64 = 0u64
+    std.Json.to_json(value, mut scratch, mut need)
+    if need <= STACK_JSON_CAP {
+        write_scratch_bytes(mut buf, scratch[0u64..need], frame_cont_prefix(codec))
+    } else {
+        write_json_large<T>(mut buf, value, need, frame_cont_prefix(codec))
+    }
+    buf.push_str("\n\n")
+}
+
+/// One SSE frame carrying a full typed snapshot of `value` (single heap allocation).
+pub fn encode<T: std.Json>(value: T, codec: Codec = .Native, id: u64 = 0u64) -> str {
+    let scratch: [u8; 1024] = [0u8; 1024]
+    let need: u64 = 0u64
+    std.Json.to_json(value, mut scratch, mut need)
+    // 72 bytes covers max `id: <20 digits>\n` + Datastar header + trailing `\n\n`.
+    let buf = std.bytes.Bytes.with_capacity(need + 72u64)
+    write_frame_header(mut buf, codec, id)
+    if need <= STACK_JSON_CAP {
+        write_scratch_bytes(mut buf, scratch[0u64..need], frame_cont_prefix(codec))
+    } else {
+        write_json_large<T>(mut buf, value, need, frame_cont_prefix(codec))
+    }
+    buf.push_str("\n\n")
+    buf.into_str_lossy()
+}
+
+/// Append only the SSE `data` payload body for `value` into `buf` (for `http.SseFrame`).
+/// Emits bare JSON for `Native` and `signals <JSON>` for `Datastar`.
+pub fn write_data<T: std.Json>(mut buf: std.bytes.Bytes, value: T, codec: Codec = .Native) {
+    if codec == .Datastar {
+        buf.push_str("signals ")
+    }
+    let scratch: [u8; 1024] = [0u8; 1024]
+    let need: u64 = 0u64
+    std.Json.to_json(value, mut scratch, mut need)
+    if need <= STACK_JSON_CAP {
+        write_scratch_bytes(mut buf, scratch[0u64..need], data_cont_prefix(codec))
+    } else {
+        write_json_large<T>(mut buf, value, need, data_cont_prefix(codec))
+    }
+}
+
+/// Encode only the SSE `data` payload body for `value` (single heap allocation).
+/// Emits bare JSON for `Native` and `signals <JSON>` for `Datastar`.
+pub fn encode_data<T: std.Json>(value: T, codec: Codec = .Native) -> str {
+    let scratch: [u8; 1024] = [0u8; 1024]
+    let need: u64 = 0u64
+    std.Json.to_json(value, mut scratch, mut need)
+    let prefix_cap: u64 = match codec { .Native => 0u64, .Datastar => 8u64 }
+    let buf = std.bytes.Bytes.with_capacity(need + prefix_cap)
+    if codec == .Datastar {
+        buf.push_str("signals ")
+    }
+    if need <= STACK_JSON_CAP {
+        write_scratch_bytes(mut buf, scratch[0u64..need], data_cont_prefix(codec))
+    } else {
+        write_json_large<T>(mut buf, value, need, data_cont_prefix(codec))
+    }
+    buf.into_str_lossy()
 }
 
 /// Decode one received event (`name` + joined `data` payload) into `T`.
+/// Accepts raw UTF-8 `[u8]` slices (and `str`) without intermediate allocations.
 /// One event carries one full snapshot; anything else fails fast.
-pub fn decode<T: std.Json>(name: str, data: str, codec: Codec) -> T fails { Error } {
-    if name != codec.event_name() { fail Error.WrongEvent }
-    let raw = match codec {
-        .Native => data.clone()
-        .Datastar => signals_payload(data)?
+pub fn decode<T: std.Json>(name: [u8], data: [u8], codec: Codec = .Native) -> T fails { Error } {
+    let expected: [u8] = match codec {
+        .Native => b"live-patch"
+        .Datastar => b"datastar-patch-signals"
     }
+    if !std.bytes.eq(name, expected) { fail Error.WrongEvent }
+    decode_for_codec<T>(data, codec)?
+}
+
+/// Detect the codec from `name` (`live-patch` or `datastar-patch-signals`) and
+/// decode `data` straight from `[u8]` into `T`.
+pub fn decode_auto<T: std.Json>(name: [u8], data: [u8]) -> T fails { Error } {
+    let .Some(codec) = Codec.from_event_name(name) else { fail Error.WrongEvent }
+    decode_for_codec<T>(data, codec)?
+}
+
+priv fn decode_json_bytes<T: std.Json>(bytes: [u8]) -> T fails { Error } {
     try {
-        std.json.decode<T>(raw)?
+        std.json.decode_bytes<T>(bytes)?
     } catch {
         _ => fail Error.InvalidJson
     }
 }
 
-priv fn signals_payload(data: str) -> str fails { Error } {
-    let b = std.text.Builder.new()
-    let found = false
-    for line in data.split("\n") {
-        if line.starts_with("signals ") {
-            if found { b.push_byte('\n') }
-            b.push_str(line[8..line.len()].clone())
-            found = true
-        } else if line.starts_with("onlyIfMissing") {
+priv fn decode_for_codec<T: std.Json>(data: [u8], codec: Codec) -> T fails { Error } {
+    match codec {
+        .Native => decode_json_bytes<T>(data)?
+        .Datastar => decode_datastar<T>(data)?
+    }
+}
+
+priv fn decode_datastar<T: std.Json>(data: [u8]) -> T fails { Error } {
+    let at: u64 = 0u64
+    let n = data.len()
+    let first_start: u64 = 0u64
+    let first_end: u64 = 0u64
+    let sig_count: u64 = 0u64
+    while at < n {
+        let line_start = at
+        let line_end = std.bytes.next_line(data, mut at)
+        let line = data[line_start..line_end]
+        if std.bytes.starts_with(line, b"signals ") {
+            if sig_count == 0u64 {
+                first_start = line_start + 8u64
+                first_end = line_end
+            }
+            sig_count = sig_count + 1u64
+        } else if std.bytes.starts_with(line, b"onlyIfMissing") {
             // Merge-only semantics are not applied on the client; refuse to lie.
-            let rest = line[13..line.len()].trim_start()
-            if rest != "false" { fail Error.UnsupportedDirective }
+            let rest = std.bytes.trim_ascii(line[13u64..line.len()])
+            if !std.bytes.eq(rest, b"false") { fail Error.UnsupportedDirective }
         }
     }
-    if !found { fail Error.MissingPayload }
-    b.finish()
+    if sig_count == 0u64 { fail Error.MissingPayload }
+    if sig_count == 1u64 { return decode_json_bytes<T>(data[first_start..first_end])? }
+    decode_multiline_signals<T>(data)?
+}
+
+@cold
+priv fn decode_multiline_signals<T: std.Json>(data: [u8]) -> T fails { Error } {
+    let joined = std.bytes.Bytes.with_capacity(data.len())
+    let at: u64 = 0u64
+    let n = data.len()
+    let first = true
+    while at < n {
+        let line_start = at
+        let line_end = std.bytes.next_line(data, mut at)
+        let line = data[line_start..line_end]
+        if std.bytes.starts_with(line, b"signals ") {
+            if !first { joined.push_byte(10u8) }
+            joined.push_bytes(line[8u64..line.len()])
+            first = false
+        }
+    }
+    decode_json_bytes<T>(joined.view_of())?
+}
+
+/// Encode a queued typed intent directly into `out` (such as Wasm linear memory)
+/// with zero heap allocations. Returns bytes written, `0` when `pending` is `.None`,
+/// or `INTENT_TOO_SMALL` while leaving `pending` intact for a retry with a larger buffer.
+pub fn drain_intent<T: std.Json>(mut pending: Option<T>, mut out: [u8]) -> u32 {
+    let written: u64 = 0u64
+    match pending {
+        .None => return 0u32
+        .Some(val) => std.Json.to_json(val, mut out, mut written)
+    }
+    if written > out.len() || written >= INTENT_TOO_SMALL.to_u64() {
+        return INTENT_TOO_SMALL
+    }
+    pending = .None
+    written.to_u32()
+}
+
+/// Copy a queued JSON string intent into `out` using bulk slice copy.
+/// Returns bytes written, `0` when empty, or `INTENT_TOO_SMALL` while leaving
+/// `outbox` intact for a retry with a larger buffer.
+pub fn drain_intent_str(mut outbox: str, mut out: [u8]) -> u32 {
+    let written: u64 = {
+        let bytes: [u8] = outbox
+        let len = bytes.len()
+        if len == 0u64 { return 0u32 }
+        if len > out.len() || len >= INTENT_TOO_SMALL.to_u64() {
+            return INTENT_TOO_SMALL
+        }
+        let _ = out.copy_bytes(bytes)
+        len
+    }
+    outbox = ""
+    written.to_u32()
 }

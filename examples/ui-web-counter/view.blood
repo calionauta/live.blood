@@ -8,10 +8,15 @@ pub struct Snapshot {
     label: str
 }
 
+@derive(std.Json, Copy, Eq)
+pub struct Intent {
+    inc: u64
+}
+
 pub struct Model {
     count: u64 = 0
     label: str = "clicks"
-    outbox: str = ""
+    pending_intent: Option<Intent> = .None
 }
 
 @derive(Copy, Eq)
@@ -35,7 +40,9 @@ pub fn on(mut s: Model, move change: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
     match change {
         Msg.Increment => {
             s.count += 1
-            s.outbox = if s.outbox == "" { "{\"inc\":1}" } else { s.outbox.clone() }
+            if s.pending_intent is .None {
+                s.pending_intent = .Some(Intent { inc: 1u64 })
+            }
         }
     }
     cmds

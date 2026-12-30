@@ -69,3 +69,150 @@ pub fn bench_decode_datastar(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+@derive(std.Json, Copy, Eq)
+priv struct BenchIntent {
+    inc: u64,
+    target_id: u64,
+}
+
+@derive(std.Json, Eq)
+priv struct BenchDashboardDto {
+    now_ms: i64,
+    max_event_seq: i64,
+    last_sync_utc: str,
+    workflows: i64,
+    runs_total: i64,
+    runs_running: i64,
+    runs_completed: i64,
+    runs_failed: i64,
+    runs_scheduled: i64,
+    runs_queued: i64,
+    runs_cancelled: i64,
+    runs_compensated: i64,
+    queue_pending: i64,
+    queue_claimed: i64,
+    timers_pending: i64,
+    dlq_active: i64,
+    triggers_enabled: i64,
+    workers_online: i64,
+    events_total: i64,
+    has_terminal: bool,
+    success_rate_pct: i64,
+    avg_duration_ms: i64,
+    p95_duration_ms: i64,
+    dc_region: str,
+    cluster: str,
+}
+
+priv fn sample_dashboard() -> BenchDashboardDto {
+    BenchDashboardDto {
+        now_ms: 1735584000000,
+        max_event_seq: 980,
+        last_sync_utc: "2026-12-30T19:00:00Z",
+        workflows: 12,
+        runs_total: 4820,
+        runs_running: 14,
+        runs_completed: 4700,
+        runs_failed: 42,
+        runs_scheduled: 18,
+        runs_queued: 9,
+        runs_cancelled: 11,
+        runs_compensated: 26,
+        queue_pending: 21,
+        queue_claimed: 7,
+        timers_pending: 33,
+        dlq_active: 2,
+        triggers_enabled: 8,
+        workers_online: 6,
+        events_total: 128400,
+        has_terminal: true,
+        success_rate_pct: 99,
+        avg_duration_ms: 184,
+        p95_duration_ms: 612,
+        dc_region: "sa-east-1",
+        cluster: "dagblood-prod-primary",
+    }
+}
+
+pub fn bench_write_native_reuse(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let snap = sample_snapshot()
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    while b.step() {
+        buf.clear()
+        live.write<BenchSnapshot>(mut buf, snap, .Native, 42u64)
+        acc = acc.wrapping_add(buf.len())
+    }
+    acc
+}
+
+pub fn bench_write_datastar_reuse(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let snap = sample_snapshot()
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    while b.step() {
+        buf.clear()
+        live.write<BenchSnapshot>(mut buf, snap, .Datastar, 42u64)
+        acc = acc.wrapping_add(buf.len())
+    }
+    acc
+}
+
+pub fn bench_encode_data_datastar(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let snap = sample_snapshot()
+    while b.step() {
+        let data = live.encode_data<BenchSnapshot>(snap, .Datastar)
+        acc = acc.wrapping_add(std.text.len(data))
+    }
+    acc
+}
+
+pub fn bench_encode_large_datastar(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let dto = sample_dashboard()
+    while b.step() {
+        let frame = live.encode<BenchDashboardDto>(dto, .Datastar, 980u64)
+        acc = acc.wrapping_add(std.text.len(frame))
+    }
+    acc
+}
+
+pub fn bench_write_large_reuse(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let dto = sample_dashboard()
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    while b.step() {
+        buf.clear()
+        live.write<BenchDashboardDto>(mut buf, dto, .Datastar, 980u64)
+        acc = acc.wrapping_add(buf.len())
+    }
+    acc
+}
+
+pub fn bench_decode_auto_datastar_bytes(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let json = std.json.encode<BenchSnapshot>(sample_snapshot())
+    let payload = "signals $json"
+    let payload_bytes: [u8] = payload
+    while b.step() {
+        match try live.decode_auto<BenchSnapshot>(b"datastar-patch-signals", payload_bytes) {
+            .Ok(s) => acc = acc.wrapping_add(s.seq),
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_drain_intent_typed(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let intent = BenchIntent { inc: 1u64, target_id: 42u64 }
+    let out: [u8; 128] = [0u8; 128]
+    while b.step() {
+        let pending: Option<BenchIntent> = .Some(intent)
+        let n = live.drain_intent<BenchIntent>(mut pending, mut out)
+        acc = acc.wrapping_add(n.to_u64())
+    }
+    acc
+}

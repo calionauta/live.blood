@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { connect, createSseParser, wasmBridge, drainIntent, INTENT_TOO_SMALL, MAX_INTENT_BYTES } from './live.js';
+import { connect, createSseParser, wasmBridge, drainIntent, postIntent, INTENT_TOO_SMALL, MAX_INTENT_BYTES } from './live.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -342,4 +342,104 @@ test('wasmBridge: Blood 0.0.27+ trap retires instance and skips blood_free in fi
     assert.equal(freeCallsAfterTrap, 0, `${mode}: repeated close() stays safe`);
   }
 });
+
+test('wasmBridge: encodeInto handles multi-byte UTF-8 and empty strings without extra allocs', () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  let next = 1024;
+  let allocs = 0;
+  let last = null;
+  const exports = {
+    memory,
+    blood_alloc(n) { allocs += 1; const p = next; next += (n + 15) & ~15; return p; },
+    blood_free() {},
+    live_feed(handle, np, nl, dp, dl) {
+      const u8 = new Uint8Array(memory.buffer);
+      const name = new TextDecoder().decode(u8.slice(np, np + nl));
+      const data = new TextDecoder().decode(u8.slice(dp, dp + dl));
+      last = { name, nl, data, dl };
+      return 1;
+    },
+    live_take_intent() { return 0; },
+  };
+  const bridge = wasmBridge(exports, 3n);
+  const payload = JSON.stringify({ label: 'ação 🚀 café' });
+  assert.equal(bridge.feed('datastar-patch-signals', payload), 1);
+  const afterWarmup = allocs;
+  assert.deepEqual(last, {
+    name: 'datastar-patch-signals',
+    nl: Buffer.byteLength('datastar-patch-signals', 'utf8'),
+    data: payload,
+    dl: Buffer.byteLength(payload, 'utf8'),
+  });
+  assert.equal(bridge.feed('', ''), 1);
+  assert.deepEqual(last, { name: '', nl: 0, data: '', dl: 0 });
+  assert.equal(bridge.feed('live-patch', '{"n":42}'), 1);
+  assert.equal(allocs, afterWarmup, 'no extra allocations after warmup');
+  bridge.close();
+});
+
+test('wasmBridge: feed refreshes cached view after memory.grow() detaches ArrayBuffer', () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  let next = 1024;
+  let grew = false;
+  let last = null;
+  const exports = {
+    memory,
+    blood_alloc(n) { const p = next; next += (n + 15) & ~15; return p; },
+    blood_free() {},
+    live_feed(handle, np, nl, dp, dl) {
+      const u8 = new Uint8Array(memory.buffer);
+      last = {
+        name: new TextDecoder().decode(u8.slice(np, np + nl)),
+        data: new TextDecoder().decode(u8.slice(dp, dp + dl)),
+      };
+      if (!grew) {
+        grew = true;
+        memory.grow(1);
+      }
+      return 1;
+    },
+    live_take_intent() { return 0; },
+  };
+  const bridge = wasmBridge(exports, 1n);
+  assert.equal(bridge.feed('live-patch', '{"step":1}'), 1);
+  assert.deepEqual(last, { name: 'live-patch', data: '{"step":1}' });
+  assert.equal(bridge.feed('live-patch', '{"step":2,"txt":"ação"}'), 1);
+  assert.deepEqual(last, { name: 'live-patch', data: '{"step":2,"txt":"ação"}' });
+  bridge.close();
+});
+
+test('postIntent and drainIntent cancel response bodies on ok and error statuses', async () => {
+  const cancels = [];
+  const makeFetch = (status) => async () => ({
+    ok: status >= 200 && status < 300,
+    status,
+    body: {
+      async cancel() { cancels.push(status); },
+    },
+  });
+  assert.equal(await postIntent('http://example.invalid/i', '{"a":1}', { fetchImpl: makeFetch(200) }), true);
+  assert.equal(await postIntent('http://example.invalid/i', '{"a":2}', { fetchImpl: makeFetch(500) }), false);
+  const bridgeOk = { takeIntent: () => '{"a":3}' };
+  assert.equal(await drainIntent(bridgeOk, 'http://example.invalid/i', { fetchImpl: makeFetch(201) }), '{"a":3}');
+  const bridgeErr = { takeIntent: () => '{"a":4}' };
+  await assert.rejects(
+    drainIntent(bridgeErr, 'http://example.invalid/i', { fetchImpl: makeFetch(503) }),
+    (err) => err.status === 503 && err.intent === '{"a":4}',
+  );
+  assert.deepEqual(cancels, [200, 500, 201, 503]);
+});
+
+test('SSE parser: empty data line and chunk-split CRLF multiline payload', () => {
+  const got = [];
+  const feed = createSseParser((ev) => got.push(ev));
+  feed('event: ping\ndata:\n\n');
+  feed('event: datastar-patch-signals\r\ndata: signals {\r');
+  feed('\ndata: signals "a": 1\r\ndata: signals }\r\n\r\n');
+  assert.deepEqual(got, [
+    { event: 'ping', data: '', id: '' },
+    { event: 'datastar-patch-signals', data: 'signals {\nsignals "a": 1\nsignals }', id: '' },
+  ]);
+});
+
 

@@ -2,10 +2,11 @@
 
 Minimal proof that a SerumUI app on `pkg/ui/web` can be driven by `live.blood`:
 
-- `view.blood` — `namespace preview`: `Model { count, label, outbox }`,
-  `Msg.Increment`, `draw` with SerumUI `number_ticker` + `button`.
+- `view.blood` — `namespace preview`: `Model { count, label, pending_intent }`,
+  typed `Intent { inc }`, `Msg.Increment`, `draw` with SerumUI `number_ticker` + `button`.
 - `frame.blood` — the standard `ui.web` surface wrapper (copied from Blood's
-  `tools/ui-preview/frame.blood`) plus `live_feed` and `live_take_intent`.
+  `tools/ui-preview/frame.blood`) plus `live_feed` (`live.decode_auto`) and
+  `live_take_intent` (`live.drain_intent`).
 - `build.sh` — stages Blood v0.0.28 libs + SerumUI + `live` core into
   `.stage/` and builds `out/surface.wasm` (uses Blood `0.0.27+` in-process
   `libLLVM` on Linux and passes `--wasm-stack-size "$WASM_STACK_SIZE"` when set).

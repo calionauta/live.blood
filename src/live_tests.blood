@@ -6,6 +6,46 @@ struct Counter {
     label: str
 }
 
+@derive(std.Json, Copy, Eq)
+struct IncIntent {
+    inc: u64
+}
+
+@derive(std.Json, Eq)
+struct NoteIntent {
+    text: str
+    count: u64
+}
+
+struct RawJson {
+    raw: str
+}
+
+impl std.Json for RawJson {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let bytes: [u8] = x.raw
+        let n = bytes.len()
+        for i in 0u64..n {
+            if at < out.len() {
+                out[at] = bytes[i]
+            }
+            at = at + 1u64
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        let s: str = std.Json.from_json(bytes, mut at)?
+        RawJson { raw: s }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s: str = std.Json.from_json_at(bytes, mut at, depth)?
+        RawJson { raw: s }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        let s: str = std.Json.absent()?
+        RawJson { raw: s }
+    }
+}
+
 test "native snapshot round-trips through the exact SSE frame" {
     let frame = live.encode(Counter { count: 3, label: "hi" }, live.Codec.Native, 7u64)
     assert frame == "id: 7\nevent: live-patch\ndata: {\"count\":3,\"label\":\"hi\"}\n\n"
@@ -39,4 +79,156 @@ test "wrong event, missing payload and invalid json fail fast with codes" {
 test "onlyIfMissing true is refused instead of silently applied" {
     let r: Result<Counter, live.Error> = try { let v = live.decode<Counter>("datastar-patch-signals", "signals {\"count\":1,\"label\":\"a\"}\nonlyIfMissing true", live.Codec.Datastar)?; .Ok(v) } catch { e => .Err(e) }
     assert match r { .Err(e) => e.code() == "UNSUPPORTED_DIRECTIVE", .Ok(_) => false }
+}
+
+test "defaulted codec and id arguments preserve compact ergonomics" {
+    let c = Counter { count: 9, label: "def" }
+    assert live.encode(c) == "event: live-patch\ndata: {\"count\":9,\"label\":\"def\"}\n\n"
+    assert live.encode(c, .Datastar) == "event: datastar-patch-signals\ndata: signals {\"count\":9,\"label\":\"def\"}\n\n"
+    let back = live.decode<Counter>("live-patch", "{\"count\":9,\"label\":\"def\"}")?
+    assert back == c
+}
+
+test "write and write_data match encode and encode_data on reused Bytes with UTF-8" {
+    let c = Counter { count: 42, label: "ação café" }
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+
+    live.write(mut buf, c, .Native, 0u64)
+    let f_nat = live.encode(c, .Native, 0u64)
+    assert std.bytes.eq(buf.view_of(), f_nat)
+
+    buf.clear()
+    live.write(mut buf, c, .Datastar, 12345u64)
+    let f_ds = live.encode(c, .Datastar, 12345u64)
+    assert f_ds == "id: 12345\nevent: datastar-patch-signals\ndata: signals {\"count\":42,\"label\":\"ação café\"}\n\n"
+    assert std.bytes.eq(buf.view_of(), f_ds)
+
+    buf.clear()
+    live.write_data(mut buf, c, .Native)
+    assert std.bytes.eq(buf.view_of(), live.encode_data(c, .Native))
+    assert live.encode_data(c, .Native) == "{\"count\":42,\"label\":\"ação café\"}"
+
+    buf.clear()
+    live.write_data(mut buf, c, .Datastar)
+    assert std.bytes.eq(buf.view_of(), live.encode_data(c, .Datastar))
+    assert live.encode_data(c, .Datastar) == "signals {\"count\":42,\"label\":\"ação café\"}"
+}
+
+test "large payloads above 1024B stack scratch round-trip cleanly" {
+    let b = std.bytes.Bytes.with_capacity(1300u64)
+    for _ in 0u64..130u64 {
+        b.push_str("0123456789")
+    }
+    let long_label = b.into_str_lossy()
+    let c = Counter { count: 777, label: long_label.clone() }
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+
+    live.write(mut buf, c, .Native, 5u64)
+    let f_nat = live.encode(c, .Native, 5u64)
+    assert std.bytes.eq(buf.view_of(), f_nat)
+    let d_nat = live.encode_data(c, .Native)
+    assert live.decode_auto<Counter>(b"live-patch", d_nat)? == c
+
+    buf.clear()
+    live.write(mut buf, c, .Datastar, 6u64)
+    let f_ds = live.encode(c, .Datastar, 6u64)
+    assert std.bytes.eq(buf.view_of(), f_ds)
+    buf.clear()
+    live.write_data(mut buf, c, .Datastar)
+    let d_ds = live.encode_data(c, .Datastar)
+    assert std.bytes.eq(buf.view_of(), d_ds)
+    assert live.decode_auto<Counter>(b"datastar-patch-signals", d_ds)? == c
+}
+
+test "custom Json emitting raw newlines cannot inject SSE frame breaks" {
+    let hostile = RawJson { raw: "{\"a\":1}\n{\"b\":2}\r\n{\"c\":3}\r{\"d\":4}" }
+    let f_nat = live.encode(hostile, .Native, 0u64)
+    assert f_nat == "event: live-patch\ndata: {\"a\":1}\ndata: {\"b\":2}\ndata: {\"c\":3}\ndata: {\"d\":4}\n\n"
+
+    let f_ds = live.encode(hostile, .Datastar, 0u64)
+    assert f_ds == "event: datastar-patch-signals\ndata: signals {\"a\":1}\ndata: signals {\"b\":2}\ndata: signals {\"c\":3}\ndata: signals {\"d\":4}\n\n"
+
+    let d_nat = live.encode_data(hostile, .Native)
+    assert d_nat == "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n{\"d\":4}"
+
+    let d_ds = live.encode_data(hostile, .Datastar)
+    assert d_ds == "signals {\"a\":1}\nsignals {\"b\":2}\nsignals {\"c\":3}\nsignals {\"d\":4}"
+
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    live.write(mut buf, hostile, .Datastar, 0u64)
+    assert std.bytes.eq(buf.view_of(), f_ds)
+
+    let pad = std.bytes.Bytes.with_capacity(1100u64)
+    for _ in 0u64..110u64 {
+        pad.push_str("0123456789")
+    }
+    let big_hostile = RawJson { raw: "{\"pad\":\"${pad.into_str_lossy()}\"\n\"x\":1}" }
+    let big_ds = live.encode_data(big_hostile, .Datastar)
+    assert std.text.contains(big_ds, "\nsignals \"x\":1}")
+    let big_frame = live.encode(big_hostile, .Native, 1u64)
+    assert std.text.contains(big_frame, "\ndata: \"x\":1}\n\n")
+}
+
+test "decode handles raw bytes, CRLF directives, multiline signals, and decode_auto" {
+    let crlf: [u8] = "signals {\"count\":5,\"label\":\"ação\"}\r\nonlyIfMissing false\r\n"
+    let decoded = live.decode<Counter>(b"datastar-patch-signals", crlf, .Datastar)?
+    assert decoded == Counter { count: 5, label: "ação" }
+
+    let multiline = b"signals {\r\nsignals \"count\": 8,\r\nsignals \"label\": \"ok\"\r\nsignals }\r\nonlyIfMissing  false\r\n"
+    assert live.decode_auto<Counter>(b"datastar-patch-signals", multiline)? == Counter { count: 8, label: "ok" }
+
+    assert live.decode_auto<Counter>(b"live-patch", b"{\"count\":2,\"label\":\"n\"}")? == Counter { count: 2, label: "n" }
+
+    let bad: Result<Counter, live.Error> = try { let v = live.decode_auto<Counter>(b"other", b"{}")?; .Ok(v) } catch { e => .Err(e) }
+    assert match bad { .Err(e) => e == live.Error.WrongEvent, .Ok(_) => false }
+
+    assert live.Codec.from_event_name(b"live-patch") == .Some(.Native)
+    assert live.Codec.from_event_name(b"datastar-patch-signals") == .Some(.Datastar)
+    assert live.Codec.from_event_name(b"other") == .None
+
+    assert live.Codec.from_str("native") == .Some(.Native)
+    assert live.Codec.from_str("  Native\r\n") == .Some(.Native)
+    assert live.Codec.from_str(" DATASTAR\t") == .Some(.Datastar)
+    assert live.Codec.from_str("json") == .None
+}
+
+test "drain_intent handles Copy and non-Copy intents without losing data when too small" {
+    let empty_buf: [u8; 0] = []
+    let small: [u8; 3] = [0u8; 3]
+    let big: [u8; 64] = [0u8; 64]
+
+    let copy_pending: Option<IncIntent> = .None
+    assert live.drain_intent<IncIntent>(mut copy_pending, mut big) == 0u32
+
+    copy_pending = .Some(IncIntent { inc: 1u64 })
+    assert live.drain_intent<IncIntent>(mut copy_pending, mut empty_buf) == live.INTENT_TOO_SMALL
+    assert live.drain_intent<IncIntent>(mut copy_pending, mut small) == live.INTENT_TOO_SMALL
+    assert copy_pending == .Some(IncIntent { inc: 1u64 })
+    let n1 = live.drain_intent<IncIntent>(mut copy_pending, mut big)
+    assert n1 == 9u32
+    assert std.bytes.eq(big[0u64..n1.to_u64()], b"{\"inc\":1}")
+    assert copy_pending == .None
+    assert live.drain_intent<IncIntent>(mut copy_pending, mut big) == 0u32
+
+    let note_pending: Option<NoteIntent> = .Some(NoteIntent { text: "ação", count: 3u64 })
+    assert live.drain_intent<NoteIntent>(mut note_pending, mut small) == live.INTENT_TOO_SMALL
+    let n2 = live.drain_intent<NoteIntent>(mut note_pending, mut big)
+    assert std.bytes.eq(big[0u64..n2.to_u64()], "{\"text\":\"ação\",\"count\":3}")
+    assert note_pending == .None
+    assert live.drain_intent<NoteIntent>(mut note_pending, mut big) == 0u32
+}
+
+test "drain_intent_str copies bytes and preserves outbox when too small" {
+    let outbox = ""
+    let small: [u8; 4] = [0u8; 4]
+    let big: [u8; 32] = [0u8; 32]
+    assert live.drain_intent_str(mut outbox, mut big) == 0u32
+
+    outbox = "{\"inc\":1}"
+    assert live.drain_intent_str(mut outbox, mut small) == live.INTENT_TOO_SMALL
+    assert outbox == "{\"inc\":1}"
+    let n = live.drain_intent_str(mut outbox, mut big)
+    assert n == 9u32
+    assert std.bytes.eq(big[0u64..n.to_u64()], b"{\"inc\":1}")
+    assert outbox == ""
 }
