@@ -122,9 +122,9 @@ examples/ui-web-counter/  spike: SerumUI + ui.web + live, headless Node test
 A Blood server can feed an HTML Datastar page and a Blood client from the same
 route: send `live.encode(snapshot, live.Codec.Datastar, id)` as the SSE body and
 serve `datastar.js` (from `datastar.blood`'s embedded bundle). The frame is
-byte-compatible with `datastar.blood`'s `SseWriter.patch_signals` — verified by a
+byte-compatible with `datastar.blood`'s `datastar.patch_signals` — verified by a
 cross-workspace test where `live.decode` consumes the event produced by
-`datastar.patch_signals_sse_event` and the `live.encode` frame carries the same
+`datastar.patch_signals_event` and the `live.encode` frame carries the same
 event/data the SDK writer sends.
 
 ```blood
@@ -148,7 +148,7 @@ Verified headlessly in Node against a real Blood v0.0.25 Wasm build:
 - Reconnect after a closed stream resumes; 2000 patches leave linear memory
   unchanged (`wasmBridge` reuses scratch buffers).
 - The Datastar codec consumes a hand-written `datastar-patch-signals` frame and
-the event emitted by `datastar.blood`'s `SseWriter`.
+the event emitted by `datastar.blood`'s `patch_signals`.
 - 4 Blood tests, 7 JS tests (`node --test js/live.test.mjs`), 1 headless Wasm
 test, plus a cross-workspace compatibility run against `datastar.blood` (32
 tests).
