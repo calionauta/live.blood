@@ -19,11 +19,11 @@ single state.
 ## Install
 
 ```blood
-Dep { name: "live", source: .Git { url: "https://github.com/calionauta/live.blood.git", tag: "v0.1.2" } }
+Dep { name: "live", source: .Git { url: "https://github.com/calionauta/live.blood.git", tag: "v0.1.3" } }
 ```
 
 ```sh
-blood pkg add github:calionauta/live.blood@v0.1.2 --name live
+blood pkg add github:calionauta/live.blood@v0.1.3 --name live
 ```
 
 Copy `js/live.js` into the web host that instantiates the `ui.web` Wasm module
