@@ -136,25 +136,29 @@ Native (non-Wasm) Blood clients need no JS: read the SSE stream with
 `pkg/http` and call `live.decode<T>(event_name, data, live.Codec.Native)` per
 event; `live.encode<T>` is all the server side needs.
 
-## Status (v0.1.0, 2026-12-29)
+## Status (v0.1.4, 2026-12-30)
 
-Verified headlessly in Node against a real Blood v0.0.25 Wasm build:
+Core codec and JS host target Blood `0.0.28`:
 
-- `ui.web` + SerumUI (`number_ticker`, `button`) builds to a **zero-import**
-  Wasm module (893,539 bytes unoptimized; includes `std`, `ui`, `ui.web`,
-  `serumui`, `motion`).
-- SSE snapshot → `live_feed` → SerumUI redraw works; key event → reducer →
-  `live_take_intent` → POST intent → server broadcast → SSE → redraw works.
-- Reconnect after a closed stream resumes; 2000 patches leave linear memory
-  unchanged (`wasmBridge` reuses scratch buffers).
-- The Datastar codec consumes a hand-written `datastar-patch-signals` frame and
-the event emitted by `datastar.blood`'s `patch_signals`.
-- 4 Blood tests, 7 JS tests (`node --test js/live.test.mjs`), 1 headless Wasm
-test, plus a cross-workspace compatibility run against `datastar.blood` (32
-tests).
+- **Blood `0.0.27+` Wasm trap retirement:** `wasmBridge` tracks retirement on
+  `WebAssembly.RuntimeError` traps (`bridge.isRetired()`), skips `blood_free`
+  in `close()` after a trap (so `finally { bridge.close(); }` never masks the
+  original trap), and fails fast on subsequent `feed()` / `takeIntent()` calls
+  until the caller recreates the Wasm instance and bridge.
+- `examples/ui-web-counter/build.sh` targets `BLOOD_SRC` `v0.0.28`, supports
+  optional `WASM_STACK_SIZE` (`--wasm-stack-size`), and benefits from Linux
+  in-process `libLLVM` wasm builds.
+- The spike was previously verified headlessly in Node against a real Blood
+  v0.0.25 Wasm build (zero-import Wasm module, 893,539 bytes unoptimized; SSE
+  snapshot → `live_feed` → redraw; intent round-trip; reconnect; 2000-patch
+  memory stability).
+- Datastar codec stays byte-compatible with `datastar.blood`'s `patch_signals`.
+- 4 Blood tests, 11 JS tests (`node --test js/live.test.mjs`), 1 headless Wasm
+  test (requires local Blood + SerumUI checkouts).
 
-Not verified yet: a real browser canvas render and a Blood `pkg/http` SSE
-server (example uses a Node server).
+Not verified yet: a real browser canvas render, a Blood `pkg/http` SSE server
+(example uses a Node server), and re-running the external SerumUI Wasm spike
+against a `v0.0.28` checkout.
 
 ## Relationship to `datastar.blood`
 

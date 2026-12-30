@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Stage and build the spike client as a zero-import wasm32 `ui.web` module.
-# Needs a Blood v0.0.25 checkout (BLOOD_SRC) and a SerumUI checkout (SERUMUI_SRC).
+# Needs a Blood v0.0.28 checkout (BLOOD_SRC) and a SerumUI checkout (SERUMUI_SRC).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-root="${BLOOD_SRC:-$HOME/tmp/blood-0025}"
+root="${BLOOD_SRC:-$HOME/tmp/blood-0028}"
 serumui="${SERUMUI_SRC:-$HOME/tmp/serumui-recon/serumui}"
 blood="${BLOOD:-blood}"
 stage="$here/.stage"
@@ -40,11 +40,15 @@ printf 'Workspace { members: [%s, %s, %s] }\n' \
     '"pkg/ui/tokens", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan"' \
     '"pkg/ui/web", "pkg/serumui", "pkg/live", "pkg/preview"' > "$stage/workspace.blood"
 cp "$here/frame.blood" "$here/view.blood" "$here/package.blood" "$stage/pkg/preview/"
+build_args=(preview --cdylib --target wasm32-unknown-unknown -o surface.wasm)
+if [ -n "${WASM_STACK_SIZE:-}" ]; then
+    build_args+=(--wasm-stack-size "$WASM_STACK_SIZE")
+fi
 (
     cd "$stage"
     export BLOOD_STD_STORE=0
     "$blood" --db db load .
-    "$blood" --db db build preview --cdylib --target wasm32-unknown-unknown -o surface.wasm
+    "$blood" --db db build "${build_args[@]}"
 )
 cp "$stage/surface.wasm" "$out/surface.wasm"
 cp "$root/pkg/ui/web/js/"{abi.js,trap.js,host.js,window.js,render.js,editor.js} "$out/"

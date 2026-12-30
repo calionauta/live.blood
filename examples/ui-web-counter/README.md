@@ -6,19 +6,20 @@ Minimal proof that a SerumUI app on `pkg/ui/web` can be driven by `live.blood`:
   `Msg.Increment`, `draw` with SerumUI `number_ticker` + `button`.
 - `frame.blood` — the standard `ui.web` surface wrapper (copied from Blood's
   `tools/ui-preview/frame.blood`) plus `live_feed` and `live_take_intent`.
-- `build.sh` — stages Blood v0.0.25 libs + SerumUI + `live` core into
-  `.stage/` and builds `out/surface.wasm`.
+- `build.sh` — stages Blood v0.0.28 libs + SerumUI + `live` core into
+  `.stage/` and builds `out/surface.wasm` (uses Blood `0.0.27+` in-process
+  `libLLVM` on Linux and passes `--wasm-stack-size "$WASM_STACK_SIZE"` when set).
 - `test.mjs` — headless integration test: real Wasm, real SSE over HTTP.
 
 ## Run
 
 ```sh
-BLOOD_SRC=$HOME/tmp/blood-0025 SERUMUI_SRC=$HOME/tmp/serumui-recon/serumui \
+BLOOD_SRC=$HOME/tmp/blood-0028 SERUMUI_SRC=$HOME/tmp/serumui-recon/serumui \
   bash examples/ui-web-counter/build.sh
 node examples/ui-web-counter/test.mjs
 ```
 
-`BLOOD_SRC` must be an `anomalyco/blood` v0.0.25 checkout (the build stages
+`BLOOD_SRC` must be an `anomalyco/blood` v0.0.28 checkout (the build stages
 its `std`, `pkg/ui`, `pkg/ui/web`, `pkg/motion`, `pkg/gpu`, ...).
 `SERUMUI_SRC` is `rishabhx29/serumui`.
 
