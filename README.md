@@ -19,11 +19,11 @@ single state.
 ## Install
 
 ```blood
-Dep { name: "live", source: .Git { url: "https://github.com/calionauta/live.blood.git", tag: "v0.1.6" } }
+Dep { name: "live", source: .Git { url: "https://github.com/calionauta/live.blood.git", tag: "v0.1.7" } }
 ```
 
 ```sh
-blood pkg add github:calionauta/live.blood@v0.1.6 --name live
+blood pkg add github:calionauta/live.blood@v0.1.7 --name live
 ```
 
 Copy `js/live.js` into the web host that instantiates the `ui.web` Wasm module
@@ -196,9 +196,9 @@ Native (non-Wasm) Blood clients need no JS: read the SSE stream with
 `pkg/http` and call `live.decode<T>(event_name, data)` per event;
 `live.write<T>` / `live.encode<T>` is all the server side needs.
 
-## Status (v0.1.6, 2026-12-30)
+## Status (v0.1.7, 2027-01-02)
 
-Core codec and JS host target Blood `0.0.28`:
+Core codec and JS host target Blood `0.0.30`:
 
 - Zero-copy `[u8]` `decode` / `decode_auto` using `std.bytes.next_line` (handles CRLF directives cleanly) and single-line fast-path `std.json.decode_bytes<T>`, with strict `onlyIfMissing` directive-boundary parsing (bare `onlyIfMissing` refused; `onlyIfMissingExtra` ignored).
 - Direct `std.bytes.Bytes` writers (`write`, `write_data`) with upfront `buf.reserve` after measuring into a 1024-byte stack scratch; `encode` / `encode_data` delegate directly to `write` / `write_data` on `Bytes.new()` (single heap allocation, zero code duplication), with raw-newline SSE framing guards and defaulted `codec` / `id` arguments.
@@ -212,7 +212,7 @@ Core codec and JS host target Blood `0.0.28`:
 
 Not verified yet: a real browser canvas render, a Blood `pkg/http` SSE server
 (example uses a Node server), and re-running the external SerumUI Wasm spike
-against a `v0.0.28` + `SERUMUI_SRC` checkout.
+against a `v0.0.30` + `SERUMUI_SRC` checkout.
 
 ## Relationship to `datastar.blood`
 

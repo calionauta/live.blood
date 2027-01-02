@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Stage and build the spike client as a zero-import wasm32 `ui.web` module.
-# Needs a Blood v0.0.28 checkout (BLOOD_SRC) and a SerumUI checkout (SERUMUI_SRC).
+# Needs a Blood v0.0.30 checkout (BLOOD_SRC) and a SerumUI checkout (SERUMUI_SRC).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="${BLOOD_SRC:-$HOME/tmp/blood-0028}"
